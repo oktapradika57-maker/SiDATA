@@ -921,7 +921,8 @@ OFFICE_ALLOWED_MENUS = [
     "🗺️ Sysinfomap (Peta & Populasi Site)",
     "🚧 Form & Peta Hard Akses",
     "📋 To Do List RTS",
-    "👥 Kelola Master Tim (PLK & PBU)"
+    "👥 Kelola Master Tim (PLK & PBU)",
+    "📂 Tracking Berkas (Pengajuan & PJB)"
 ]
 
 if st.session_state['role'] is None and st.session_state.get('active_menu') not in OFFICE_ALLOWED_MENUS:
@@ -4036,6 +4037,414 @@ def render_pbu_route_map_html(routes_list, hard_access_list=None, map_theme="Dar
     return html_map
 
 # =============================================================================
+# 📂 ENGINE TRACKING BERKAS PENGAJUAN & PJB (MULTI-NOP LIVE GOOGLE SHEETS)
+# =============================================================================
+TRK_BERKAS_SHEET_ID = "1R-bJueYyGUWmhltGr78v6PJZfHf2fiKCjnwGjt9U0og"
+TRK_BERKAS_NOP_ORDER = ["PALANGKARAYA", "PBUN", "TARAKAN", "PONTIANAK", "REGIONAL"]
+TRK_BERKAS_JENIS_OPTS = ["UANG MUKA", "BIAYA", "SVA", "LAINNYA"]
+TRK_BERKAS_STAGE_OPTS = [
+    "🔴 Pending / Revisi",
+    "🟠 Sirkulasi / Waiting",
+    "🟡 Proses PJB (Sudah TRF)",
+    "🟢 Done / Closed"
+]
+TRK_BERKAS_PROGRES_OPTS = ["Submit", "Sirkulasi Berkas", "Revisi", "Waiting", "Pending", "Done"]
+TRK_BERKAS_DROPING_OPTS = ["", "Pending", "Sirkulasi Berkas", "Waiting", "Done Transfer", "Done TRF", "Done PJB"]
+TRK_BERKAS_PJB_OPTS = ["", "PENDING", "PROSES", "Waiting", "Done PJB", "DONE", "Closed"]
+TRK_BERKAS_TUJUAN_OPTS = ["", "REGIONAL", "PUSAT"]
+
+_TRK_BERKAS_CACHE_FALLBACK = {}
+
+def _trk_service_account_email():
+    try:
+        return json.loads(st.secrets["gcp_json"]).get("client_email", "-")
+    except Exception:
+        return "-"
+
+@st.cache_resource(ttl=3600, show_spinner=False)
+def get_trk_berkas_spreadsheet():
+    creds_json = st.secrets["gcp_json"]
+    creds_dict = json.loads(creds_json)
+    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    client = gspread.authorize(creds)
+    return _gsheet_retry(client.open_by_key, TRK_BERKAS_SHEET_ID)
+
+def _trk_parse_rupiah(val):
+    if val is None or (isinstance(val, float) and val != val):
+        return 0.0
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    s = str(val).strip()
+    if not s or s.lower() in ("nan", "none", "-"):
+        return 0.0
+    s_clean = re.sub(r"(?i)rp\.?\s*", "", s).replace(" ", "")
+    if "," in s_clean and "." in s_clean:
+        if s_clean.rfind(",") > s_clean.rfind("."):
+            s_clean = s_clean.replace(".", "").replace(",", ".")
+        else:
+            s_clean = s_clean.replace(",", "")
+    elif s_clean.count(".") > 1:
+        s_clean = s_clean.replace(".", "")
+    elif "." in s_clean:
+        parts = s_clean.split(".")
+        s_clean = s_clean.replace(".", "") if len(parts[-1]) == 3 else s_clean
+    elif "," in s_clean:
+        parts = s_clean.split(",")
+        s_clean = s_clean.replace(",", "") if len(parts[-1]) == 3 else s_clean.replace(",", ".")
+    try:
+        return float(s_clean)
+    except Exception:
+        return 0.0
+
+def _trk_fmt_rupiah_sheet(num_val):
+    v = _trk_parse_rupiah(num_val)
+    if v <= 0:
+        return ""
+    return "Rp" + "{:,.0f}".format(v).replace(",", ".")
+
+def _trk_canon_nop(tab_title):
+    t = str(tab_title or "").strip().upper()
+    if "PALANGKA" in t or t == "PLK":
+        return "PALANGKARAYA"
+    if "PBUN" in t or "PANGKALAN" in t or t == "PBU":
+        return "PBUN"
+    if "TARAKAN" in t or t == "TRK":
+        return "TARAKAN"
+    if "PONTIANAK" in t or t == "PTK":
+        return "PONTIANAK"
+    if "REGIONAL" in t or t == "REG":
+        return "REGIONAL"
+    return t
+
+def _trk_classify_stage(nop_canon, st_berkas, st_drop, st_pjb, jenis_pengajuan=""):
+    """Mengklasifikasikan posisi berkas lintas NOP secara konsisten ke 4 tahapan jelas."""
+    sb = str(st_berkas or "").strip().lower()
+    sd = str(st_drop or "").strip().lower()
+    sp = str(st_pjb or "").strip().lower()
+    jn = str(jenis_pengajuan or "").strip().lower()
+
+    if any(k in (sb, sd, sp) or "revisi" in k or "tolak" in k or "pending" in k for k in (sb, sd, sp) if k):
+        # Pastikan cek kata kunci secara akurat
+        if any(w in sb for w in ("revisi", "tolak", "pending")) or any(w in sd for w in ("revisi", "tolak", "pending")) or any(w in sp for w in ("revisi", "tolak", "pending")):
+            return "PENDING", "🔴 Pending / Revisi"
+
+    if any(w in sp for w in ("proses", "on progress", "on proses")):
+        return "PROSES_PJB", "🟡 Proses PJB (Sudah TRF)"
+
+    is_drop_done = any(w in sd for w in ("done", "trf", "transfer", "closed", "cair"))
+    is_pjb_done = any(w in sp for w in ("done", "closed", "selesai"))
+
+    if is_pjb_done:
+        return "DONE", "🟢 Done / Closed"
+
+    if any(w in sb for w in ("sirkulasi", "waiting")) or any(w in sd for w in ("sirkulasi", "waiting")) or any(w in sp for w in ("sirkulasi", "waiting")):
+        return "SIRKULASI", "🟠 Sirkulasi / Waiting"
+    if is_drop_done and ("uang muka" in jn or "um" == jn) and not is_pjb_done:
+        return "PROSES_PJB", "🟡 Proses PJB (Sudah TRF)"
+    if is_drop_done and not sp:
+        return "DONE", "🟢 Done / Closed"
+
+    return "SIRKULASI", "🟠 Sirkulasi / Waiting"
+
+def parse_trk_berkas_tab_rows(tab_title, raw_rows):
+    """Mem-parsing baris mentah dari salah satu tab spreadsheet TRAKING PENGAJUAN & PJB menjadi skema terpadu."""
+    if not raw_rows or len(raw_rows) < 2:
+        return []
+    nop_c = _trk_canon_nop(tab_title)
+    out = []
+
+    def _cell(row, idx):
+        return str(row[idx]).strip() if len(row) > idx and row[idx] is not None else ""
+
+    for r_num, rv in enumerate(raw_rows[1:], start=2):
+        # Lewati baris kosong total
+        if not any(str(c).strip() for c in rv):
+            continue
+
+        if nop_c == "TARAKAN":
+            no_v, jns, nom_p, ket, tgl = _cell(rv, 0), _cell(rv, 1), _cell(rv, 2), _cell(rv, 3), _cell(rv, 4)
+            st_b, nom_s, st_d, st_p = _cell(rv, 5), _cell(rv, 6), _cell(rv, 7), _cell(rv, 8)
+            tgl_drop, tgl_pjb, pic, nopol, tujuan, note = "", "", "", "", "", ""
+        elif nop_c == "PBUN":
+            no_v, jns, nom_p, ket, tgl = _cell(rv, 0), _cell(rv, 1), _cell(rv, 2), _cell(rv, 3), _cell(rv, 4)
+            st_b, nom_s, tgl_drop, st_d, st_p, tgl_pjb = _cell(rv, 5), _cell(rv, 6), _cell(rv, 7), _cell(rv, 8), _cell(rv, 9), _cell(rv, 10)
+            pic, nopol, tujuan, note = "", "", "", ""
+        elif nop_c == "PALANGKARAYA":
+            no_v, jns, nom_p, ket, tgl = _cell(rv, 0), _cell(rv, 1), _cell(rv, 2), _cell(rv, 3), _cell(rv, 4)
+            st_b, nom_s, st_d, st_p, note = _cell(rv, 5), _cell(rv, 6), _cell(rv, 7), _cell(rv, 8), _cell(rv, 9)
+            tgl_drop, tgl_pjb, pic, nopol, tujuan = "", "", "", "", ""
+        elif nop_c == "PONTIANAK":
+            no_v, jns, nom_p, ket = _cell(rv, 0), _cell(rv, 1), _cell(rv, 2), _cell(rv, 3)
+            pic, nopol, tgl, st_b, nom_s, st_p, note = _cell(rv, 4), _cell(rv, 5), _cell(rv, 6), _cell(rv, 7), _cell(rv, 8), _cell(rv, 9), _cell(rv, 10)
+            st_d = st_b
+            tgl_drop, tgl_pjb, tujuan = "", "", ""
+        else:  # REGIONAL / fallback
+            no_v, jns, nom_p, ket, tgl = _cell(rv, 0), _cell(rv, 1), _cell(rv, 2), _cell(rv, 3), _cell(rv, 4)
+            st_b, nom_s, st_p, tujuan = _cell(rv, 5), _cell(rv, 6), _cell(rv, 7), _cell(rv, 8)
+            st_d = st_b
+            tgl_drop, tgl_pjb, pic, nopol, note = "", "", "", "", ""
+
+        # Lewati baris header ganda / subtotal kosong tanpa keterangan & nomor pengajuan
+        if not ket and not nom_p and not jns:
+            continue
+        if ket.lower() in ("keterangan", "total", "grand total") or jns.lower() == "pengajuan":
+            continue
+
+        nom_rp = _trk_parse_rupiah(nom_s)
+        st_code, st_lbl = _trk_classify_stage(nop_c, st_b, st_d, st_p, jns)
+
+        # Rangkai teks posisi berkas yang langsung terbaca jelas
+        pos_parts = []
+        if st_b: pos_parts.append(f"Berkas: {st_b}")
+        if st_d and st_d.lower() != st_b.lower(): pos_parts.append(f"Drop/Progres: {st_d}")
+        if st_p and st_p.lower() != st_d.lower(): pos_parts.append(f"PJB/Akhir: {st_p}")
+        if tujuan: pos_parts.append(f"Tujuan: {tujuan}")
+        posisi_ringkas = " ➔ ".join(pos_parts) if pos_parts else "-"
+
+        out.append({
+            "NOP": nop_c,
+            "Sheet_Tab": tab_title,
+            "Row_Num": r_num,
+            "No": no_v,
+            "Pengajuan": jns.upper() if jns else "-",
+            "Nomor_Pengajuan": nom_p or "-",
+            "Keterangan": ket or "-",
+            "Tanggal_Pengajuan": tgl or "-",
+            "Status_Berkas": st_b or "-",
+            "Nominal_Rp": nom_rp,
+            "Nominal_Teks": sv_rp(nom_rp) if nom_rp > 0 else (nom_s or "-"),
+            "Status_Droping": st_d or "-",
+            "Status_PJB": st_p or "-",
+            "Tgl_Drop_Dana": tgl_drop,
+            "Tgl_Submit_PJB": tgl_pjb,
+            "PIC": pic,
+            "Nopol_Genset": nopol,
+            "Tujuan_Dana": tujuan,
+            "Note": note,
+            "Stage_Code": st_code,
+            "Stage_Label": st_lbl,
+            "Posisi_Ringkas": posisi_ringkas
+        })
+    return out
+
+def build_trk_native_row(nop_canon, data_dict):
+    """Mengonversi dictionary form input/update menjadi list kolom sesuai struktur asli masing-masing tab NOP."""
+    no_s = str(data_dict.get("No", "")).strip()
+    jns_s = str(data_dict.get("Pengajuan", "UANG MUKA")).strip()
+    nom_p = str(data_dict.get("Nomor_Pengajuan", "")).strip()
+    if nom_p == "-": nom_p = ""
+    ket_s = str(data_dict.get("Keterangan", "")).strip()
+    tgl_s = str(data_dict.get("Tanggal_Pengajuan", "")).strip()
+    st_b = str(data_dict.get("Status_Berkas", "Submit")).strip()
+    nom_raw = data_dict.get("Nominal_Rp", 0)
+    nom_fmt = _trk_fmt_rupiah_sheet(nom_raw) if _trk_parse_rupiah(nom_raw) > 0 else str(data_dict.get("Nominal_Teks", "")).strip()
+    if nom_fmt == "-": nom_fmt = ""
+    st_d = str(data_dict.get("Status_Droping", "")).strip()
+    if st_d == "-": st_d = ""
+    st_p = str(data_dict.get("Status_PJB", "")).strip()
+    if st_p == "-": st_p = ""
+    tgl_dr = str(data_dict.get("Tgl_Drop_Dana", "")).strip()
+    tgl_pj = str(data_dict.get("Tgl_Submit_PJB", "")).strip()
+    pic_s = str(data_dict.get("PIC", "")).strip()
+    nop_s = str(data_dict.get("Nopol_Genset", "")).strip()
+    tuj_s = str(data_dict.get("Tujuan_Dana", "")).strip()
+    note_s = str(data_dict.get("Note", "")).strip()
+
+    if nop_canon == "TARAKAN":
+        return [no_s, jns_s, nom_p, ket_s, tgl_s, st_b, nom_fmt, st_d, st_p]
+    elif nop_canon == "PBUN":
+        return [no_s, jns_s, nom_p, ket_s, tgl_s, st_b, nom_fmt, tgl_dr, st_d, st_p, tgl_pj]
+    elif nop_canon == "PALANGKARAYA":
+        return [no_s, jns_s, nom_p, ket_s, tgl_s, st_b, nom_fmt, st_d, st_p, note_s]
+    elif nop_canon == "PONTIANAK":
+        return [no_s, jns_s, nom_p, ket_s, pic_s, nop_s, tgl_s, st_b, nom_fmt, st_p, note_s]
+    else:  # REGIONAL
+        return [no_s, jns_s, nom_p, ket_s, tgl_s, st_b, nom_fmt, st_p, tuj_s]
+
+@st.cache_data(ttl=180, show_spinner=False)
+def load_all_trk_berkas_live():
+    """Membaca seluruh tab spreadsheet TRAKING PENGAJUAN & PJB dalam 1x batch request."""
+    try:
+        sh = get_trk_berkas_spreadsheet()
+        ws_list = _gsheet_retry(sh.worksheets)
+        tab_map = {}
+        tab_titles = []
+        for ws in ws_list:
+            cn = _trk_canon_nop(ws.title)
+            tab_map[cn] = ws.title
+            tab_titles.append(ws.title)
+        ranges = [f"'{t}'!A:L" for t in tab_titles]
+        batch_res = _gsheet_retry(sh.values_batch_get, ranges)
+        v_ranges = batch_res.get("valueRanges", [])
+        all_rows = []
+        for t_title, vr in zip(tab_titles, v_ranges):
+            vals = vr.get("values", [])
+            all_rows.extend(parse_trk_berkas_tab_rows(t_title, vals))
+        df_all = pd.DataFrame(all_rows)
+        _TRK_BERKAS_CACHE_FALLBACK["df"] = df_all
+        _TRK_BERKAS_CACHE_FALLBACK["tab_map"] = tab_map
+        return df_all, tab_map, None
+    except Exception as e:
+        if _is_quota_429(e) and "df" in _TRK_BERKAS_CACHE_FALLBACK:
+            return _TRK_BERKAS_CACHE_FALLBACK["df"].copy(), _TRK_BERKAS_CACHE_FALLBACK.get("tab_map", {}), "⚠️ Kuota Google Sheets padat (menampilkan cache terakhir)."
+        return pd.DataFrame(), {}, str(e)
+
+def trk_berkas_append_new(nop_canon, tab_map, data_dict):
+    """Menambah berkas baru langsung ke tab NOP target di spreadsheet TRAKING PENGAJUAN & PJB."""
+    sh = get_trk_berkas_spreadsheet()
+    tab_title = tab_map.get(nop_canon, nop_canon)
+    ws = _gsheet_retry(sh.worksheet, tab_title)
+    existing_col_a = _gsheet_retry(ws.col_values, 1)
+    nums_a = [int(x) for x in existing_col_a[1:] if str(x).strip().isdigit()]
+    if not str(data_dict.get("No", "")).strip():
+        data_dict["No"] = str((max(nums_a) if nums_a else len(existing_col_a)) + 1)
+    row_vals = build_trk_native_row(nop_canon, data_dict)
+    _gsheet_retry(ws.append_row, row_vals, value_input_option="USER_ENTERED")
+    load_all_trk_berkas_live.clear()
+    return data_dict["No"]
+
+def trk_berkas_update_row(nop_canon, sheet_tab, row_num, data_dict):
+    """Memperbarui tepat 1 baris berkas pada tab NOP target tanpa mengubah baris lainnya."""
+    sh = get_trk_berkas_spreadsheet()
+    ws = _gsheet_retry(sh.worksheet, sheet_tab)
+    row_vals = build_trk_native_row(nop_canon, data_dict)
+    _gsheet_retry(ws.update, range_name=f"A{int(row_num)}", values=[row_vals], value_input_option="USER_ENTERED")
+    load_all_trk_berkas_live.clear()
+    return True
+
+def render_trk_berkas_table_html(df_view, is_mobile=False):
+    """Tabel Full-View Responsif untuk Tracking Berkas Pengajuan & PJB (Multi-NOP)."""
+    if df_view is None or df_view.empty:
+        return "<div style='padding:18px;text-align:center;border-radius:14px;border:1px dashed var(--ux-line);color:var(--ux-muted);'>Tidak ada berkas yang cocok dengan filter saat ini.</div>"
+
+    css = """
+    <style>
+    .tb-wrap{width:100%;margin:8px 0 18px;border-radius:16px;overflow:hidden;border:1px solid var(--ux-line);background:var(--ux-card);box-shadow:var(--ux-shadow)}
+    .tb-tbl{width:100%;border-collapse:collapse;table-layout:fixed;font-size:.82rem;line-height:1.45;color:var(--ux-ink)}
+    .tb-tbl thead th{background:linear-gradient(135deg,#091224,#134e4a);color:#f8fafc;font-weight:800;font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;padding:10px 9px;text-align:left;border-bottom:2px solid rgba(20,184,166,.55)}
+    .tb-tbl tbody td{padding:9px;vertical-align:top;border-bottom:1px solid var(--ux-line);word-wrap:break-word;overflow-wrap:anywhere;white-space:normal}
+    .tb-tbl tbody tr:last-child td{border-bottom:0}
+    .tb-tbl tbody tr:hover{background:var(--ux-card2)}
+    .tb-r-pend{background:rgba(239,68,68,.08)} .tb-r-sirk{background:rgba(245,158,11,.08)} .tb-r-pjb{background:rgba(234,179,8,.08)} .tb-r-done{background:rgba(16,185,129,.06)}
+    .tb-pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:.70rem;font-weight:800;color:#fff;margin:0 4px 3px 0;white-space:nowrap}
+    .tp-pend{background:#dc2626} .tp-sirk{background:#ea580c} .tp-pjb{background:#ca8a04} .tp-done{background:#059669} .tp-nop{background:#0f766e} .tp-jns{background:#2563eb}
+    .tb-sub{display:block;font-size:.74rem;color:var(--ux-muted);margin-top:2px}
+    @media (max-width:860px){
+        .tb-tbl thead{display:none}
+        .tb-tbl,.tb-tbl tbody,.tb-tbl tr,.tb-tbl td{display:block;width:100% !important}
+        .tb-tbl tbody tr{margin:10px;border:1px solid var(--ux-line);border-radius:12px;padding:6px 8px;background:var(--ux-card)}
+        .tb-tbl tbody td{border-bottom:1px dashed var(--ux-line);padding:6px 4px}
+        .tb-tbl tbody td:last-child{border-bottom:0}
+        .tb-tbl tbody td::before{content:attr(data-lbl);display:block;font-size:.68rem;font-weight:800;text-transform:uppercase;color:var(--ux-muted)}
+    }
+    </style>
+    """
+
+    rows_h = []
+    for num, (_, r) in enumerate(df_view.iterrows(), 1):
+        sc = str(r.get("Stage_Code", ""))
+        if sc == "PENDING": p_cls, r_cls = "tp-pend", "tb-r-pend"
+        elif sc == "PROSES_PJB": p_cls, r_cls = "tp-pjb", "tb-r-pjb"
+        elif sc == "DONE": p_cls, r_cls = "tp-done", "tb-r-done"
+        else: p_cls, r_cls = "tp-sirk", "tb-r-sirk"
+
+        extra_bits = []
+        if str(r.get("Tgl_Drop_Dana", "")).strip(): extra_bits.append(f"Drop: {r['Tgl_Drop_Dana']}")
+        if str(r.get("Tgl_Submit_PJB", "")).strip(): extra_bits.append(f"Submit PJB: {r['Tgl_Submit_PJB']}")
+        if str(r.get("Tujuan_Dana", "")).strip(): extra_bits.append(f"Tujuan: {r['Tujuan_Dana']}")
+        if str(r.get("PIC", "")).strip(): extra_bits.append(f"PIC: {r['PIC']}")
+        if str(r.get("Nopol_Genset", "")).strip(): extra_bits.append(f"Unit: {r['Nopol_Genset']}")
+        if str(r.get("Note", "")).strip(): extra_bits.append(f"💬 {r['Note']}")
+        extra_html = f"<span class='tb-sub'>{' · '.join(_esc(x) for x in extra_bits)}</span>" if extra_bits else ""
+
+        rows_h.append(
+            f'<tr class="{r_cls}">'
+            f'<td data-lbl="No" style="text-align:center;font-weight:800;">{num}</td>'
+            f'<td data-lbl="NOP &amp; Jenis"><span class="tb-pill tp-nop">{_esc(r.get("NOP", "-"))}</span><span class="tb-pill tp-jns">{_esc(r.get("Pengajuan", "-"))}</span><span class="tb-sub">📅 {_esc(r.get("Tanggal_Pengajuan", "-"))}</span></td>'
+            f'<td data-lbl="Nomor Pengajuan"><b style="color:var(--ux-accent);">{_esc(r.get("Nomor_Pengajuan", "-"))}</b><span class="tb-sub">Baris Sheet #{_esc(r.get("Row_Num", "-"))}</span></td>'
+            f'<td data-lbl="Keterangan Berkas">{_esc(r.get("Keterangan", "-"))}{extra_html}</td>'
+            f'<td data-lbl="Nominal" style="font-weight:800;font-variant-numeric:tabular-nums;">{_esc(r.get("Nominal_Teks", "-"))}</td>'
+            f'<td data-lbl="Posisi &amp; Status Berkas"><span class="tb-pill {p_cls}">{_esc(r.get("Stage_Label", "-"))}</span><span class="tb-sub">{_esc(r.get("Posisi_Ringkas", "-"))}</span></td>'
+            f'</tr>'
+        )
+
+    return (
+        css
+        + '<div class="tb-wrap"><table class="tb-tbl">'
+        + '<thead><tr>'
+        + '<th style="width:4%;text-align:center;">No</th>'
+        + '<th style="width:15%;">NOP &amp; Jenis</th>'
+        + '<th style="width:17%;">Nomor Pengajuan</th>'
+        + '<th style="width:31%;">Keterangan &amp; Catatan</th>'
+        + '<th style="width:12%;">Nominal</th>'
+        + '<th style="width:21%;">Posisi Berkas Saat Ini</th>'
+        + '</tr></thead><tbody>'
+        + "".join(rows_h)
+        + '</tbody></table></div>'
+    )
+
+def build_trk_berkas_excel(df_all):
+    """Export Rekap Tracking Berkas Pengajuan & PJB (Ringkasan per NOP + Detail Semua Berkas)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    NAVY, GREEN_BG, RED_BG, AMBER_BG = "0F3D3E", "DCFCE7", "FEE2E2", "FEF3C7"
+    thin = Side(style="thin", color="CBD5E1")
+    brd = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws1 = wb.active
+    ws1.title = "Ringkasan_Per_NOP"
+    hdr1 = ["NOP", "Total Berkas", "Done / Closed", "Proses PJB", "Sirkulasi / Waiting", "Pending / Revisi", "Total Nominal (Rp)", "Nominal Belum Selesai (Rp)"]
+    for ci, h in enumerate(hdr1, 1):
+        c = ws1.cell(row=1, column=ci, value=h)
+        c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor=NAVY); c.border = brd
+    if df_all is not None and not df_all.empty:
+        ri = 2
+        for nop_nm in TRK_BERKAS_NOP_ORDER:
+            sub = df_all[df_all["NOP"] == nop_nm]
+            if sub.empty:
+                continue
+            vals = [
+                nop_nm, len(sub),
+                int((sub["Stage_Code"] == "DONE").sum()),
+                int((sub["Stage_Code"] == "PROSES_PJB").sum()),
+                int((sub["Stage_Code"] == "SIRKULASI").sum()),
+                int((sub["Stage_Code"] == "PENDING").sum()),
+                float(sub["Nominal_Rp"].sum()),
+                float(sub[sub["Stage_Code"] != "DONE"]["Nominal_Rp"].sum())
+            ]
+            for ci, v in enumerate(vals, 1):
+                c = ws1.cell(row=ri, column=ci, value=v); c.border = brd
+                if ci >= 7: c.number_format = "#,##0"
+            ri += 1
+    for ci in range(1, len(hdr1) + 1):
+        ws1.column_dimensions[get_column_letter(ci)].width = 22
+
+    ws2 = wb.create_sheet("Detail_Semua_Berkas")
+    cols_exp = ["NOP", "Pengajuan", "Nomor_Pengajuan", "Keterangan", "Tanggal_Pengajuan", "Nominal_Rp", "Stage_Label", "Status_Berkas", "Status_Droping", "Status_PJB", "Tgl_Drop_Dana", "Tgl_Submit_PJB", "Tujuan_Dana", "PIC", "Nopol_Genset", "Note"]
+    for ci, h in enumerate(cols_exp, 1):
+        c = ws2.cell(row=1, column=ci, value=h)
+        c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor=NAVY); c.border = brd
+    ws2.freeze_panes = "D2"
+    if df_all is not None and not df_all.empty:
+        for ri, (_, rw) in enumerate(df_all.iterrows(), 2):
+            sc = str(rw.get("Stage_Code", ""))
+            f_c = GREEN_BG if sc == "DONE" else (RED_BG if sc == "PENDING" else AMBER_BG)
+            for ci, col_nm in enumerate(cols_exp, 1):
+                c = ws2.cell(row=ri, column=ci, value=rw.get(col_nm, ""))
+                c.border = brd; c.fill = PatternFill("solid", fgColor=f_c)
+                if col_nm == "Nominal_Rp": c.number_format = "#,##0"
+    for ci, col_nm in enumerate(cols_exp, 1):
+        ws2.column_dimensions[get_column_letter(ci)].width = 44 if col_nm == "Keterangan" else 20
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+# =============================================================================
 # 📦 ENGINE MASTER MATERIAL LOGISTIK (List Name Part Filter.xlsx + CLOUD + MULTI-NOP)
 # =============================================================================
 LOGISTIK_NOP_OPTS = ["Palangkaraya", "Pangkalan Bun"]
@@ -6839,7 +7248,8 @@ else:
         "🛡️ SiDAVID (Verifikasi Internal)",
         "🚧 Form & Peta Hard Akses",
         "📋 To Do List RTS",
-        "👥 Kelola Master Tim (PLK & PBU)"
+        "👥 Kelola Master Tim (PLK & PBU)",
+        "📂 Tracking Berkas (Pengajuan & PJB)"
     ]
     c_top1, c_top2, c_top3 = st.columns([2.3, 5.4, 2.3])
     with c_top1:
@@ -12039,6 +12449,20 @@ elif menu == "🏢 Portal Office":
             st.session_state['active_menu'] = "👥 Kelola Master Tim (PLK & PBU)"
             st.rerun()
 
+    st.markdown("<br>", unsafe_allow_html=True)
+    c_off10, c_off11, c_off12 = st.columns(3)
+    with c_off10:
+        st.markdown("""
+            <div class='area-card' style='border-top-color: #14B8A6;'>
+                <div style='font-size: 44px; margin-bottom: 10px;'>📂</div>
+                <div class='login-title' style='font-size: 19px;'>Tracking Berkas &amp; PJB</div>
+                <div class='login-desc' style='font-size: 13px;'>Trace posisi berkas Pengajuan &amp; PJB per NOP (PLK, PBU, Tarakan, Pontianak, Regional), Input &amp; Update langsung.</div>
+            </div>
+        """, unsafe_allow_html=True)
+        if st.button("📂 BUKA TRACKING BERKAS & PJB", type="primary", use_container_width=True, key="off_btn_trk_berkas"):
+            st.session_state['active_menu'] = "📂 Tracking Berkas (Pengajuan & PJB)"
+            st.rerun()
+
 
 # =========================================================================
 # MENU 12: PROGRAM NOP & TASK FORCE (FAST LAZY LOAD + HARD ACCESS PBU + TIER MAPS)
@@ -13931,6 +14355,387 @@ elif menu == "👥 Kelola Master Tim (PLK & PBU)":
                         st.rerun()
             except Exception as e:
                 st.error(f"Gagal memproses file Excel tim: {e}")
+
+# =========================================================================
+# MENU 16: TRACKING BERKAS PENGAJUAN & PJB (TRACE, INPUT & UPDATE PER NOP)
+# =========================================================================
+elif menu == "📂 Tracking Berkas (Pengajuan & PJB)":
+    df_trk_all, trk_tab_map, trk_err = load_all_trk_berkas_live()
+
+    if trk_err and df_trk_all.empty:
+        sa_mail = _trk_service_account_email()
+        ux_hero(
+            "FINANCE & PJB DOCUMENT TRACKER",
+            "Tracking Berkas Pengajuan & PJB Multi-NOP",
+            "Sinkronisasi langsung 2 arah (Trace, Input Baru & Update Status) ke spreadsheet TRAKING PENGAJUAN & PJB."
+        )
+        st.error(f"⚠️ Belum bisa membuka spreadsheet **`TRAKING PENGAJUAN & PJB`**: `{trk_err}`")
+        st.info(
+            f"🔑 **Cara mengaktifkan akses langsung (1x saja):**\n"
+            f"1. Buka spreadsheet **`TRAKING PENGAJUAN & PJB`** di Google Sheets.\n"
+            f"2. Klik tombol **Share / Bagikan** di kanan atas.\n"
+            f"3. Tambahkan email Service Account berikut sebagai **Editor**:\n"
+            f"   `{sa_mail}`\n"
+            f"4. Klik tombol **🔄 Coba Muat Ulang** di bawah."
+        )
+        if st.button("🔄 Coba Muat Ulang Koneksi Spreadsheet", type="primary", key="btn_trk_retry"):
+            get_trk_berkas_spreadsheet.clear()
+            load_all_trk_berkas_live.clear()
+            st.rerun()
+        st.stop()
+
+    if trk_err:
+        st.warning(trk_err)
+
+    tot_b = len(df_trk_all)
+    cnt_done_b = int((df_trk_all["Stage_Code"] == "DONE").sum()) if tot_b else 0
+    cnt_pjb_b = int((df_trk_all["Stage_Code"] == "PROSES_PJB").sum()) if tot_b else 0
+    cnt_sirk_b = int((df_trk_all["Stage_Code"] == "SIRKULASI").sum()) if tot_b else 0
+    cnt_pend_b = int((df_trk_all["Stage_Code"] == "PENDING").sum()) if tot_b else 0
+    nom_open_b = float(df_trk_all[df_trk_all["Stage_Code"] != "DONE"]["Nominal_Rp"].sum()) if tot_b else 0.0
+
+    ux_hero(
+        "FINANCE & PJB DOCUMENT COMMAND CENTER",
+        "Tracking Berkas Pengajuan & PJB (Multi-NOP)",
+        "Trace posisi berkas Uang Muka, Biaya & SVA secara live per NOP (Palangkaraya, Pangkalan Bun, Tarakan, Pontianak, Regional), input berkas baru & update status langsung ke Google Sheets.",
+        stats=[
+            (f"{tot_b}", "Total Berkas"),
+            (f"{cnt_pend_b}", "🔴 Pending / Revisi"),
+            (f"{cnt_sirk_b}", "🟠 Sirkulasi / Waiting"),
+            (f"{cnt_pjb_b}", "🟡 Proses PJB"),
+            (f"{cnt_done_b}", "🟢 Done / Closed")
+        ],
+        split=[
+            ("Done / Closed", cnt_done_b, "#34D399"),
+            ("Proses PJB", cnt_pjb_b, "#FACC15"),
+            ("Sirkulasi / Waiting", cnt_sirk_b, "#FB923C"),
+            ("Pending / Revisi", cnt_pend_b, "#FB7185")
+        ] if tot_b > 0 else None
+    )
+
+    _tb_flash = st.session_state.pop("trk_berkas_flash", None)
+    if _tb_flash:
+        st.success(_tb_flash)
+
+    c_tb_nav, c_tb_rf = st.columns([4.6, 1.0])
+    with c_tb_nav:
+        trk_nav = st.radio(
+            "Sub-Menu Tracking Berkas:",
+            [
+                "🔎 1. Trace Berkas per NOP",
+                "➕ 2. Input Pengajuan Berkas Baru",
+                "✏️ 3. Update Status & Posisi Berkas",
+                "📊 4. Rekap NOP, WA Follow-Up & Export"
+            ],
+            horizontal=True,
+            key="trk_berkas_nav",
+            label_visibility="collapsed"
+        )
+    with c_tb_rf:
+        if st.button("🔄 Refresh Sheet", use_container_width=True, key="btn_trk_rf_top"):
+            load_all_trk_berkas_live.clear()
+            st.rerun()
+
+    st.markdown("<hr style='margin: 8px 0 18px 0;'>", unsafe_allow_html=True)
+
+    avail_nops = [n for n in TRK_BERKAS_NOP_ORDER if n in trk_tab_map] + [n for n in trk_tab_map if n not in TRK_BERKAS_NOP_ORDER]
+    if not avail_nops:
+        avail_nops = list(TRK_BERKAS_NOP_ORDER)
+
+    # ---------------------------------------------------------------------
+    # SUB-1: TRACE BERKAS PER NOP (SEARCH, FILTER STATUS & FULL VIEW)
+    # ---------------------------------------------------------------------
+    if trk_nav == "🔎 1. Trace Berkas per NOP":
+        cf1, cf2, cf3, cf4 = st.columns([1.2, 1.4, 1.1, 1.7])
+        f_nop_tb = cf1.selectbox("📍 Pilih NOP:", ["Semua NOP"] + avail_nops, key="tb_flt_nop")
+        f_stg_tb = cf2.selectbox(
+            "🚦 Posisi / Status Berkas:",
+            ["Semua Status", "⚠️ Belum Selesai (Pending + Sirkulasi + Proses PJB)"] + TRK_BERKAS_STAGE_OPTS,
+            key="tb_flt_stg"
+        )
+        f_jns_tb = cf3.selectbox("🏷️ Jenis:", ["Semua Jenis"] + TRK_BERKAS_JENIS_OPTS, key="tb_flt_jns")
+        f_q_tb = cf4.text_input("🔍 Cari No. Pengajuan / Nobis / Keterangan / Nopol:", key="tb_flt_q")
+
+        df_v = df_trk_all.copy() if not df_trk_all.empty else pd.DataFrame()
+        if not df_v.empty:
+            if f_nop_tb != "Semua NOP":
+                df_v = df_v[df_v["NOP"] == f_nop_tb]
+            if f_stg_tb.startswith("⚠️"):
+                df_v = df_v[df_v["Stage_Code"] != "DONE"]
+            elif f_stg_tb != "Semua Status":
+                df_v = df_v[df_v["Stage_Label"] == f_stg_tb]
+            if f_jns_tb != "Semua Jenis":
+                df_v = df_v[df_v["Pengajuan"].astype(str).str.upper().str.contains(f_jns_tb)]
+            if f_q_tb.strip():
+                ql = f_q_tb.strip().lower()
+                df_v = df_v[df_v.apply(lambda r: ql in f"{r['Nomor_Pengajuan']} {r['Keterangan']} {r['Tanggal_Pengajuan']} {r['Posisi_Ringkas']} {r['PIC']} {r['Nopol_Genset']} {r['Note']}".lower(), axis=1)]
+
+            # Urutkan: Pending/Revisi & Sirkulasi paling atas, lalu baris terbaru di sheet
+            prio_map = {"PENDING": 0, "SIRKULASI": 1, "PROSES_PJB": 2, "DONE": 3}
+            df_v["_p"] = df_v["Stage_Code"].map(prio_map).fillna(9)
+            df_v = df_v.sort_values(by=["_p", "NOP", "Row_Num"], ascending=[True, True, False]).drop(columns=["_p"]).reset_index(drop=True)
+
+        tot_nom_v = float(df_v["Nominal_Rp"].sum()) if not df_v.empty else 0.0
+        open_nom_v = float(df_v[df_v["Stage_Code"] != "DONE"]["Nominal_Rp"].sum()) if not df_v.empty else 0.0
+        km1, km2, km3, km4 = st.columns(4)
+        km1.metric("📄 Berkas Ditampilkan", f"{len(df_v)} Berkas")
+        km2.metric("💰 Total Nominal (Filter)", sv_rp(tot_nom_v))
+        km3.metric("⏳ Nominal Belum Closed", sv_rp(open_nom_v))
+        km4.metric("🔴 Pending / Revisi", f"{int((df_v['Stage_Code'] == 'PENDING').sum()) if not df_v.empty else 0} Berkas")
+
+        ch1, ch2 = st.columns([2.6, 1.6])
+        ch1.markdown(f"#### 📋 Hasil Trace Berkas ({len(df_v)} Berkas)")
+        mode_tbl_tb = ch2.radio("Mode Tampilan:", ["📋 Tabel Full Responsif", "📊 Mode Copy/Sort"], horizontal=True, key="tb_view_style", label_visibility="collapsed")
+
+        if mode_tbl_tb == "📋 Tabel Full Responsif":
+            st.markdown(render_trk_berkas_table_html(df_v.head(200), is_mobile=IS_HP), unsafe_allow_html=True)
+            if len(df_v) > 200:
+                st.caption(f"Menampilkan 200 dari {len(df_v)} berkas teratas. Gunakan filter NOP/Pencarian untuk mempersempit hasil.")
+        else:
+            cols_s = ["NOP", "Pengajuan", "Nomor_Pengajuan", "Keterangan", "Tanggal_Pengajuan", "Nominal_Teks", "Stage_Label", "Status_Berkas", "Status_Droping", "Status_PJB", "Tujuan_Dana", "Note"]
+            st.dataframe(df_v[[c for c in cols_s if c in df_v.columns]], use_container_width=True, hide_index=True, height=min(max((len(df_v) + 1) * 38 + 20, 180), 900))
+
+    # ---------------------------------------------------------------------
+    # SUB-2: INPUT PENGAJUAN BERKAS BARU LANGSUNG KE GOOGLE SHEETS PER NOP
+    # ---------------------------------------------------------------------
+    elif trk_nav == "➕ 2. Input Pengajuan Berkas Baru":
+        st.markdown("### ➕ Input Pengajuan Berkas Baru (Auto-Simpan ke Tab NOP)")
+        st.info("💡 Data yang diinput di sini langsung masuk ke tab NOP yang dipilih pada spreadsheet **`TRAKING PENGAJUAN & PJB`** sesuai format kolom asli masing-masing NOP.")
+
+        with st.container(border=True):
+            ci1, ci2, ci3 = st.columns(3)
+            in_nop_tb = ci1.selectbox("📍 Pilih Tab NOP Tujuan *:", avail_nops, key="tb_in_nop")
+            in_jns_tb = ci2.selectbox("🏷️ Jenis Pengajuan *:", TRK_BERKAS_JENIS_OPTS, key="tb_in_jns")
+            in_tgl_tb = ci3.date_input("📅 Tanggal Pengajuan *:", value=datetime.date.today(), key="tb_in_tgl")
+
+            ci4, ci5 = st.columns([1.4, 2.2])
+            in_nomp_tb = ci4.text_input("🔢 Nomor Pengajuan / Nobis:", placeholder="Cth: 1950/KUT-KAL/UM/XI/2026 atau SVA-2026-xxxx", key="tb_in_nomp")
+            in_nom_tb = ci5.number_input("💰 Nominal (Rp) *:", min_value=0.0, value=0.0, step=50000.0, format="%.0f", key="tb_in_nom")
+
+            in_ket_tb = st.text_area("📝 Keterangan Lengkap Berkas *:", placeholder="Cth: 512 - Nobis UM Ops Rutin (Tahap 1) NOP Palangkaraya Bulan Desember 2026", height=85, key="tb_in_ket")
+
+            ci6, ci7, ci8 = st.columns(3)
+            in_stb_tb = ci6.selectbox("📄 Status Berkas / Progres:", TRK_BERKAS_PROGRES_OPTS, index=0, key="tb_in_stb")
+            if in_nop_tb in ("TARAKAN", "PBUN", "PALANGKARAYA"):
+                in_std_tb = ci7.selectbox("💸 Status Droping / Progres Lanjutan:", TRK_BERKAS_DROPING_OPTS, index=0, key="tb_in_std")
+                in_stp_tb = ci8.selectbox("📑 Status PJB / Status Akhir:", TRK_BERKAS_PJB_OPTS, index=0, key="tb_in_stp")
+            else:
+                in_std_tb = ""
+                in_stp_tb = ci7.selectbox("📑 Status Akhir (DONE / PENDING):", TRK_BERKAS_PJB_OPTS, index=1, key="tb_in_stp_o")
+                if in_nop_tb == "REGIONAL":
+                    in_tuj_tb = ci8.selectbox("🏢 Tujuan Dana:", TRK_BERKAS_TUJUAN_OPTS, index=1, key="tb_in_tuj")
+                else:
+                    in_tuj_tb = ""
+
+            # Kolom kontekstual khusus sesuai struktur tab NOP
+            in_tdrop_tb, in_tpjb_tb, in_pic_tb, in_nopol_tb, in_note_tb = "", "", "", "", ""
+            if in_nop_tb == "PBUN":
+                cp1, cp2 = st.columns(2)
+                use_tdr = cp1.checkbox("Isi Tgl Drop Dana?", value=False, key="tb_in_utdr")
+                if use_tdr:
+                    in_tdrop_tb = cp1.date_input("Tgl Drop Dana:", value=datetime.date.today(), key="tb_in_tdr").strftime("%d-%m-%Y")
+                use_tpj = cp2.checkbox("Isi Tgl Submit PJB?", value=False, key="tb_in_utpj")
+                if use_tpj:
+                    in_tpjb_tb = cp2.date_input("Tgl Submit PJB:", value=datetime.date.today(), key="tb_in_tpj").strftime("%d-%m-%Y")
+            elif in_nop_tb == "PONTIANAK":
+                cp1, cp2, cp3 = st.columns(3)
+                in_pic_tb = cp1.text_input("👤 PIC:", placeholder="Nama PIC...", key="tb_in_pic")
+                in_nopol_tb = cp2.text_input("🚗 NOPOL / GENSET:", placeholder="Cth: KH 8870 AQ", key="tb_in_nopol")
+                in_note_tb = cp3.text_input("💬 Note / Catatan:", placeholder="Catatan tambahan...", key="tb_in_note_ptk")
+            elif in_nop_tb == "PALANGKARAYA":
+                in_note_tb = st.text_input("💬 Catatan Tambahan (Kolom J):", placeholder="Cth: Di trf bertahap / Menunggu TTD...", key="tb_in_note_plk")
+
+            if st.button("🚀 SIMPAN BERKAS BARU KE SPREADSHEET TRACKING", type="primary", use_container_width=True, key="btn_tb_save_new"):
+                if not in_ket_tb.strip():
+                    st.error("⚠️ Keterangan berkas wajib diisi!")
+                else:
+                    try:
+                        with st.spinner(f"Menyimpan berkas ke tab '{trk_tab_map.get(in_nop_tb, in_nop_tb)}'..."):
+                            new_no = trk_berkas_append_new(in_nop_tb, trk_tab_map, {
+                                "No": "",
+                                "Pengajuan": in_jns_tb,
+                                "Nomor_Pengajuan": in_nomp_tb.strip(),
+                                "Keterangan": in_ket_tb.strip(),
+                                "Tanggal_Pengajuan": in_tgl_tb.strftime("%d-%m-%Y"),
+                                "Status_Berkas": in_stb_tb,
+                                "Nominal_Rp": in_nom_tb,
+                                "Status_Droping": in_std_tb,
+                                "Status_PJB": in_stp_tb,
+                                "Tgl_Drop_Dana": in_tdrop_tb,
+                                "Tgl_Submit_PJB": in_tpjb_tb,
+                                "PIC": in_pic_tb.strip(),
+                                "Nopol_Genset": in_nopol_tb.strip(),
+                                "Tujuan_Dana": in_tuj_tb if in_nop_tb == "REGIONAL" else "",
+                                "Note": in_note_tb.strip()
+                            })
+                        st.session_state["trk_berkas_flash"] = f"✅ Berkas #{new_no} (**{in_nop_tb}** · {sv_rp(in_nom_tb)}) berhasil ditambahkan ke spreadsheet!"
+                        st.rerun()
+                    except Exception as e_add:
+                        st.error(f"⚠️ Gagal menyimpan (pastikan Service Account memiliki akses **Editor**): {e_add}")
+
+    # ---------------------------------------------------------------------
+    # SUB-3: UPDATE STATUS & POSISI BERKAS LANGSUNG KE BARIS ASLI SHEET
+    # ---------------------------------------------------------------------
+    elif trk_nav == "✏️ 3. Update Status & Posisi Berkas":
+        st.markdown("### ✏️ Update Posisi Berkas (Sirkulasi ➔ Droping / Transfer ➔ PJB ➔ Closed)")
+        if df_trk_all.empty:
+            st.info("Belum ada data berkas untuk diupdate.")
+        else:
+            cu1, cu2, cu3 = st.columns([1.2, 1.5, 1.8])
+            u_nop = cu1.selectbox("📍 Pilih NOP:", avail_nops, key="tb_upd_nop")
+            u_scope = cu2.radio("Filter Pilihan:", ["⚠️ Belum Done/Closed Saja", "📚 Semua Berkas NOP Ini"], horizontal=True, key="tb_upd_sc")
+            u_search = cu3.text_input("🔍 Filter Cepat Berkas:", key="tb_upd_q")
+
+            df_u = df_trk_all[df_trk_all["NOP"] == u_nop].copy()
+            if u_scope.startswith("⚠️"):
+                df_u = df_u[df_u["Stage_Code"] != "DONE"]
+            if u_search.strip():
+                ql = u_search.strip().lower()
+                df_u = df_u[df_u.apply(lambda r: ql in f"{r['Nomor_Pengajuan']} {r['Keterangan']} {r['Posisi_Ringkas']}".lower(), axis=1)]
+
+            if df_u.empty:
+                st.success(f"🎉 Tidak ada berkas yang cocok pada filter **{u_nop}** (semua sudah Done/Closed).")
+            else:
+                df_u = df_u.sort_values("Row_Num", ascending=False).reset_index(drop=True)
+                opt_map_u = {}
+                opt_lbls_u = []
+                for _, ru in df_u.iterrows():
+                    lb = f"Baris #{ru['Row_Num']} · [{ru['Stage_Label']}] {ru['Nomor_Pengajuan']} · {ru['Nominal_Teks']} · {str(ru['Keterangan'])[:72]}"
+                    opt_map_u[lb] = ru.to_dict()
+                    opt_lbls_u.append(lb)
+
+                picked_u_lbl = st.selectbox("Pilih Berkas yang Akan Diupdate:", opt_lbls_u, key="tb_upd_pick")
+                rec_u = opt_map_u[picked_u_lbl]
+                rk = f"{rec_u['NOP']}_{rec_u['Row_Num']}"
+
+                with st.container(border=True):
+                    st.markdown(f"**Tab Sheet:** `{rec_u['Sheet_Tab']}` · **Baris:** `#{rec_u['Row_Num']}` · **Status Saat Ini:** `{rec_u['Stage_Label']}` (`{rec_u['Posisi_Ringkas']}`)")
+
+                    ue1, ue2, ue3 = st.columns(3)
+                    jns_opts_u = TRK_BERKAS_JENIS_OPTS + ([rec_u["Pengajuan"]] if rec_u["Pengajuan"] not in TRK_BERKAS_JENIS_OPTS and rec_u["Pengajuan"] != "-" else [])
+                    u_jns = ue1.selectbox("Jenis Pengajuan:", jns_opts_u, index=jns_opts_u.index(rec_u["Pengajuan"]) if rec_u["Pengajuan"] in jns_opts_u else 0, key=f"tbu_jns_{rk}")
+                    u_nomp = ue2.text_input("Nomor Pengajuan:", value="" if rec_u["Nomor_Pengajuan"] == "-" else rec_u["Nomor_Pengajuan"], key=f"tbu_nomp_{rk}")
+                    u_tgl = ue3.text_input("Tanggal Pengajuan:", value="" if rec_u["Tanggal_Pengajuan"] == "-" else rec_u["Tanggal_Pengajuan"], key=f"tbu_tgl_{rk}")
+
+                    ue4, ue5 = st.columns([2.2, 1.2])
+                    u_ket = ue4.text_area("Keterangan:", value="" if rec_u["Keterangan"] == "-" else rec_u["Keterangan"], height=75, key=f"tbu_ket_{rk}")
+                    u_nom = ue5.number_input("Nominal (Rp):", min_value=0.0, value=float(rec_u["Nominal_Rp"]), step=50000.0, format="%.0f", key=f"tbu_nom_{rk}")
+
+                    def _sel_with_cur(col_widget, lbl, base_opts, cur_val, wkey):
+                        cv = "" if cur_val == "-" else str(cur_val)
+                        opts = list(base_opts)
+                        if cv and cv not in opts:
+                            opts.insert(0, cv)
+                        return col_widget.selectbox(lbl, opts, index=opts.index(cv) if cv in opts else 0, key=wkey)
+
+                    ue6, ue7, ue8 = st.columns(3)
+                    u_stb = _sel_with_cur(ue6, "Status Berkas / Progres:", TRK_BERKAS_PROGRES_OPTS, rec_u["Status_Berkas"], f"tbu_stb_{rk}")
+                    if u_nop in ("TARAKAN", "PBUN", "PALANGKARAYA"):
+                        u_std = _sel_with_cur(ue7, "Status Droping / Progres Lanjutan:", TRK_BERKAS_DROPING_OPTS, rec_u["Status_Droping"], f"tbu_std_{rk}")
+                        u_stp = _sel_with_cur(ue8, "Status PJB / Akhir:", TRK_BERKAS_PJB_OPTS, rec_u["Status_PJB"], f"tbu_stp_{rk}")
+                        u_tuj = ""
+                    else:
+                        u_std = u_stb
+                        u_stp = _sel_with_cur(ue7, "Status Akhir:", TRK_BERKAS_PJB_OPTS, rec_u["Status_PJB"], f"tbu_stp_{rk}")
+                        u_tuj = _sel_with_cur(ue8, "Tujuan Dana:", TRK_BERKAS_TUJUAN_OPTS, rec_u["Tujuan_Dana"], f"tbu_tuj_{rk}") if u_nop == "REGIONAL" else ""
+
+                    u_tdr, u_tpj, u_pic, u_npl, u_note = rec_u["Tgl_Drop_Dana"], rec_u["Tgl_Submit_PJB"], rec_u["PIC"], rec_u["Nopol_Genset"], rec_u["Note"]
+                    if u_nop == "PBUN":
+                        up1, up2 = st.columns(2)
+                        u_tdr = up1.text_input("Tgl Drop Dana:", value=u_tdr, placeholder="Cth: 30-11-2026", key=f"tbu_tdr_{rk}")
+                        u_tpj = up2.text_input("Tgl Submit PJB:", value=u_tpj, placeholder="Cth: 02-12-2026", key=f"tbu_tpj_{rk}")
+                    elif u_nop == "PONTIANAK":
+                        up1, up2, up3 = st.columns(3)
+                        u_pic = up1.text_input("PIC:", value=u_pic, key=f"tbu_pic_{rk}")
+                        u_npl = up2.text_input("NOPOL / GENSET:", value=u_npl, key=f"tbu_npl_{rk}")
+                        u_note = up3.text_input("Note / Catatan:", value=u_note, key=f"tbu_note_{rk}")
+                    elif u_nop == "PALANGKARAYA":
+                        u_note = st.text_input("Catatan Tambahan (Kolom J):", value=u_note, key=f"tbu_note_plk_{rk}")
+
+                    if st.button("💾 SIMPAN UPDATE POSISI BERKAS KE SPREADSHEET", type="primary", use_container_width=True, key=f"btn_tbu_save_{rk}"):
+                        try:
+                            with st.spinner("Menyimpan pembaruan baris ke Google Sheets..."):
+                                trk_berkas_update_row(u_nop, rec_u["Sheet_Tab"], rec_u["Row_Num"], {
+                                    "No": rec_u["No"],
+                                    "Pengajuan": u_jns,
+                                    "Nomor_Pengajuan": u_nomp.strip(),
+                                    "Keterangan": u_ket.strip(),
+                                    "Tanggal_Pengajuan": u_tgl.strip(),
+                                    "Status_Berkas": u_stb,
+                                    "Nominal_Rp": u_nom,
+                                    "Status_Droping": u_std,
+                                    "Status_PJB": u_stp,
+                                    "Tgl_Drop_Dana": u_tdr.strip(),
+                                    "Tgl_Submit_PJB": u_tpj.strip(),
+                                    "PIC": u_pic.strip(),
+                                    "Nopol_Genset": u_npl.strip(),
+                                    "Tujuan_Dana": u_tuj,
+                                    "Note": u_note.strip()
+                                })
+                            st.session_state["trk_berkas_flash"] = f"✅ Berkas Baris #{rec_u['Row_Num']} (**{u_nop}**) berhasil diperbarui di Google Sheets!"
+                            st.rerun()
+                        except Exception as e_upd:
+                            st.error(f"⚠️ Gagal menyimpan perubahan (pastikan Service Account punya izin **Editor**): {e_upd}")
+
+    # ---------------------------------------------------------------------
+    # SUB-4: REKAP PER NOP, AUTO-WA FOLLOW UP PENDING & EXPORT EXCEL
+    # ---------------------------------------------------------------------
+    else:
+        st.markdown("### 📊 Rekapitulasi Tracking Berkas per NOP")
+        if df_trk_all.empty:
+            st.info("Belum ada data berkas untuk direkap.")
+        else:
+            rekap_rows = []
+            for nop_n in avail_nops:
+                sub = df_trk_all[df_trk_all["NOP"] == nop_n]
+                if sub.empty:
+                    continue
+                rekap_rows.append({
+                    "NOP": nop_n,
+                    "Total Berkas": len(sub),
+                    "🟢 Done / Closed": int((sub["Stage_Code"] == "DONE").sum()),
+                    "🟡 Proses PJB": int((sub["Stage_Code"] == "PROSES_PJB").sum()),
+                    "🟠 Sirkulasi / Waiting": int((sub["Stage_Code"] == "SIRKULASI").sum()),
+                    "🔴 Pending / Revisi": int((sub["Stage_Code"] == "PENDING").sum()),
+                    "Total Nominal": sv_rp(sub["Nominal_Rp"].sum()),
+                    "Nominal Belum Closed": sv_rp(sub[sub["Stage_Code"] != "DONE"]["Nominal_Rp"].sum()),
+                    "_open_cnt": int((sub["Stage_Code"] != "DONE").sum()),
+                    "_done_cnt": int((sub["Stage_Code"] == "DONE").sum())
+                })
+            df_rk_tb = pd.DataFrame(rekap_rows)
+            st.dataframe(df_rk_tb.drop(columns=["_open_cnt", "_done_cnt"]), use_container_width=True, hide_index=True)
+
+            st.markdown("##### 📈 Perbandingan Berkas Closed vs Belum Selesai per NOP")
+            df_ch_tb = df_rk_tb.set_index("NOP")[["_done_cnt", "_open_cnt"]].rename(columns={"_done_cnt": "Done / Closed", "_open_cnt": "Belum Selesai (Open/Pending/PJB)"})
+            ui_bar_chart(df_ch_tb, color=["#10B981", "#EF4444"], horizontal=True)
+
+            # Generator WA Follow-Up Berkas Pending / Belum Closed per NOP
+            st.markdown("##### 📱 Generator WA Follow-Up Berkas Belum Selesai")
+            wa_nop_pick = st.selectbox("Pilih NOP untuk Broadcast WA Follow-Up:", ["Semua NOP"] + avail_nops, key="tb_wa_nop")
+            df_wa_open = df_trk_all[df_trk_all["Stage_Code"] != "DONE"].copy()
+            if wa_nop_pick != "Semua NOP":
+                df_wa_open = df_wa_open[df_wa_open["NOP"] == wa_nop_pick]
+
+            wa_txt = f"*📂 UPDATE TRACKING BERKAS & PJB ({wa_nop_pick})*\n🗓️ Update: {datetime.datetime.now().strftime('%d %b %Y %H:%M WIB')}\nTotal Berkas Belum Closed: *{len(df_wa_open)} Berkas* ({sv_rp(df_wa_open['Nominal_Rp'].sum()) if not df_wa_open.empty else 'Rp 0'})\n\n"
+            for ix_w, (_, rw_b) in enumerate(df_wa_open.head(25).iterrows(), 1):
+                wa_txt += (
+                    f"{ix_w}. *[{rw_b['NOP']}]* {rw_b['Stage_Label']}\n"
+                    f"   📄 {rw_b['Nomor_Pengajuan']} | {rw_b['Nominal_Teks']}\n"
+                    f"   📝 {str(rw_b['Keterangan'])[:120]}\n"
+                    f"   🚦 {rw_b['Posisi_Ringkas']}\n"
+                )
+            wa_txt += "\n_Generated via SIDATA Tracking Berkas & PJB_"
+
+            c_ex1, c_ex2 = st.columns(2)
+            c_ex1.link_button("📱 KIRIM FOLLOW-UP BERKAS KE WHATSAPP", f"https://wa.me/?text={urllib.parse.quote(wa_txt)}", type="primary", use_container_width=True)
+            c_ex2.download_button(
+                "📥 Download Rekap Lengkap Tracking Berkas (.xlsx)",
+                data=build_trk_berkas_excel(df_trk_all),
+                file_name=f"Rekap_Tracking_Berkas_PJB_{datetime.date.today()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="btn_tb_dl_xlsx"
+            )
 
 # FOOTER HAK CIPTA OKTA PRADIKA
 # -------------------------------------------------------------------------
