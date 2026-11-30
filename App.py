@@ -2490,7 +2490,7 @@ TODO_CAT_ACTIVITY_OPTS = [
     "Standby / Leave / Admin"
 ]
 
-TODO_STATUS_OPTS = ["Waiting Update", "Pending", "On Progress", "Done"]
+TODO_STATUS_OPTS = ["Waiting Update", "Waiting Site Tshoot/Backup", "Pending", "On Progress", "Done"]
 TODO_ROLE_OPTS = ["TE", "MBP", "CME", "FME / TE", "Leader Cluster", "Helper / Driver", "Lainnya"]
 
 COLS_TODO_EXCEL = [
@@ -2536,9 +2536,9 @@ def find_duplicate_todo_tids(df_todo):
         sd = _fmt_date_short(rw.get("Start Date"))
         fme_u = _clean_cell_str(rw.get("FME Name")).upper()
         cat_l = _clean_cell_str(rw.get("Category Task")).lower()
-        if not tid or not sid_n:
+        if not tid or (not sid_n and "standby" not in cat_l):
             continue
-        key = (sid_n, sd, fme_u, cat_l)
+        key = (sid_n or "STANDBY", sd, fme_u, cat_l)
         is_done = _clean_cell_str(rw.get("Status Task")).lower() in ("done", "closed", "selesai")
         upd = _clean_cell_str(rw.get("Updated_At"))
         groups.setdefault(key, []).append((tid, is_done, upd, i_r))
@@ -2568,8 +2568,24 @@ def is_todolist_pm_task(cat_task="", cat_act="", activity=""):
         return True
     return False
 
+def is_todolist_standby_task(cat_task="", cat_act="", activity="", status_task=""):
+    """Menentukan apakah task dalam mode Standby (tim tidak usah isi SIDATA -> status Waiting Site Tshoot/Backup)."""
+    ct = str(cat_task or "").strip().lower()
+    ca = str(cat_act or "").strip().lower()
+    ac = str(activity or "").strip().lower()
+    st_l = str(status_task or "").strip().lower()
+    if "standby" in ct or "stanby" in ct:
+        return True
+    if "standby" in ac or "stanby" in ac:
+        return True
+    if "waiting site tshoot" in st_l:
+        return True
+    if ("standby" in ca or "stanby" in ca) and ct not in ("on leave", "sick", "cuti", "sakit", "izin"):
+        return True
+    return False
+
 def evaluate_todolist_rts(df_todo, db_list, active_date=None):
-    """Sinkronisasi To Do List RTS dengan report SIDATA (Auto-Closing untuk Non-PM, Update Manual RTS untuk PM) + Carry-Over Pending + Double Input."""
+    """Sinkronisasi To Do List RTS dengan report SIDATA (Auto-Closing Non-PM, PM Manual RTS, Standby = Waiting Site Tshoot/Backup tanpa SIDATA) + Carry-Over Pending + Double Input."""
     if active_date is None:
         active_date = datetime.date.today()
     if df_todo is None or df_todo.empty:
@@ -2603,19 +2619,34 @@ def evaluate_todolist_rts(df_todo, db_list, active_date=None):
         start_d = start_dt_obj.date() if pd.notna(start_dt_obj) else active_date
         start_iso = start_d.strftime("%Y-%m-%d")
 
-        is_pm = is_todolist_pm_task(cat_t, cat_act, act_v)
+        is_standby = is_todolist_standby_task(cat_t, cat_act, act_v, st_manual)
+        is_pm = (not is_standby) and is_todolist_pm_task(cat_t, cat_act, act_v)
 
         matched_rep = None
-        if sid_n and sid_n in sid_idx:
+        if sid_n and sid_n in sid_idx and sid_n != "STANDBY":
             reps = [rp for rp in sid_idx[sid_n] if rp["tgl"] >= start_iso]
             if reps:
                 matched_rep = reps[-1]
 
         is_manual_done = st_manual.strip().lower() in ("done", "closed", "selesai")
-        auto_closed_hit = (matched_rep is not None) and (not is_pm)
+        auto_closed_hit = (matched_rep is not None) and (not is_pm) and (not is_standby)
         needs_cloud_close = auto_closed_hit and (not is_manual_done)
 
-        if is_pm:
+        if is_standby:
+            # Mode Standby: tim TIDAK usah isi SIDATA -> otomatis Waiting Site Tshoot/Backup
+            if not sid_raw:
+                sid_raw = "STANDBY (Waiting Site)"
+            if is_manual_done:
+                eff_status = "Done"
+                end_eff = end_s if end_s else start_iso
+                sync_lbl = "✅ Done (Standby Selesai / Dialihkan)"
+                bukti_lbl = "📡 Standby Selesai (Update Manual RTS)"
+            else:
+                eff_status = "Waiting Site Tshoot/Backup" if st_manual.strip().lower() in ("", "waiting update", "waiting site tshoot/backup") else st_manual
+                end_eff = end_s
+                sync_lbl = "📡 Standby — Waiting Site Tshoot/Backup"
+                bukti_lbl = "📡 Standby: Tidak perlu isi SIDATA · Waiting Site Tshoot/Backup"
+        elif is_pm:
             # Khusus PM: tim TIDAK wajib upload SIDATA -> kendali penuh manual oleh RTS
             eff_status = "Done" if is_manual_done else st_manual
             if is_manual_done:
@@ -2647,17 +2678,18 @@ def evaluate_todolist_rts(df_todo, db_list, active_date=None):
             bukti_lbl = "❌ Belum terdeteksi di SIDATA"
 
         is_today = (start_d == active_date)
-        is_carry = (start_d < active_date) and (eff_status != "Done")
+        # Mode Standby harian tidak di-carry-over sebagai tunggakan pending keesokan hari
+        is_carry = (start_d < active_date) and (eff_status != "Done") and (not is_standby)
         aging_h = (active_date - start_d).days if is_carry else 0
 
         if is_carry:
             tipe_board = f"🔁 Carry-Over (H+{aging_h})"
         elif is_today:
-            tipe_board = "📌 Hari Ini"
+            tipe_board = "📡 Standby Hari Ini" if is_standby else "📌 Hari Ini"
         elif start_d > active_date:
             tipe_board = "🗓️ Mendatang"
         else:
-            tipe_board = "📁 Arsip Closed"
+            tipe_board = "📡 Arsip Standby" if is_standby else "📁 Arsip Closed"
 
         row_out = {
             "Task_ID": tid,
@@ -2681,6 +2713,7 @@ def evaluate_todolist_rts(df_todo, db_list, active_date=None):
             "Status_Sync_SIDATA": sync_lbl,
             "Bukti_SIDATA": bukti_lbl,
             "Is_PM": is_pm,
+            "Is_Standby": is_standby,
             "Is_Carry_Over": is_carry,
             "Is_Active_Board": (is_today or is_carry),
             "Needs_Cloud_Close": needs_cloud_close,
@@ -2707,10 +2740,11 @@ def render_todolist_responsive_table(df_show, is_mobile=False):
     .td-row-done{background:rgba(16,185,129,.07)}
     .td-row-carry{background:rgba(239,68,68,.08)}
     .td-row-pend{background:rgba(245,158,11,.07)}
+    .td-row-stby{background:rgba(124,58,237,.08)}
     .td-pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:.70rem;font-weight:800;line-height:1.35;margin:0 4px 3px 0;white-space:nowrap}
     .td-p1{background:#dc2626;color:#fff} .td-p2{background:#d97706;color:#fff} .td-p3{background:#475569;color:#fff}
-    .td-st-done{background:#059669;color:#fff} .td-st-pend{background:#dc2626;color:#fff} .td-st-wait{background:#d97706;color:#fff} .td-st-prog{background:#2563eb;color:#fff}
-    .td-bd-carry{background:#be123c;color:#fff} .td-bd-today{background:#1d4ed8;color:#fff} .td-bd-arch{background:#475569;color:#fff} .td-bd-dup{background:#f59e0b;color:#111827} .td-bd-pm{background:#0284c7;color:#fff}
+    .td-st-done{background:#059669;color:#fff} .td-st-pend{background:#dc2626;color:#fff} .td-st-wait{background:#d97706;color:#fff} .td-st-prog{background:#2563eb;color:#fff} .td-st-stby{background:#7c3aed;color:#fff}
+    .td-bd-carry{background:#be123c;color:#fff} .td-bd-today{background:#1d4ed8;color:#fff} .td-bd-arch{background:#475569;color:#fff} .td-bd-dup{background:#f59e0b;color:#111827} .td-bd-pm{background:#0284c7;color:#fff} .td-bd-stby{background:#6d28d9;color:#fff}
     .td-sub{display:block;font-size:.74rem;color:var(--ux-muted);margin-top:2px}
     .td-site{font-weight:800;font-size:.85rem;color:var(--ux-accent)}
     .td-cards{display:flex;flex-direction:column;gap:10px;margin:8px 0 18px}
@@ -2733,6 +2767,7 @@ def render_todolist_responsive_table(df_show, is_mobile=False):
     def _s_cls(st_v):
         sl = str(st_v).lower()
         if sl == "done": return "td-st-done"
+        if "tshoot" in sl or "standby" in sl or "backup" in sl: return "td-st-stby"
         if "pend" in sl: return "td-st-pend"
         if "prog" in sl: return "td-st-prog"
         return "td-st-wait"
@@ -2745,7 +2780,7 @@ def render_todolist_responsive_table(df_show, is_mobile=False):
             is_d = bool(r.get("Is_Duplicate", False))
             bdr = "#059669" if st_v == "Done" else ("#dc2626" if is_c else "#2563EB")
             bd_cls = "td-bd-carry" if is_c else ("td-bd-today" if "Hari Ini" in str(r.get("Tipe_Board", "")) else "td-bd-arch")
-            dup_b = ('<span class="td-pill td-bd-dup">⚠️ Double Input</span>' if is_d else "") + ('<span class="td-pill td-bd-pm">🛠️ PM Manual</span>' if bool(r.get("Is_PM", False)) else "")
+            dup_b = ('<span class="td-pill td-bd-dup">⚠️ Double Input</span>' if is_d else "") + ('<span class="td-pill td-bd-pm">🛠️ PM Manual</span>' if bool(r.get("Is_PM", False)) else "") + ('<span class="td-pill td-bd-stby">📡 Standby</span>' if bool(r.get("Is_Standby", False)) else "")
             act_txt = " · ".join([x for x in [str(r.get("Activity", "")).strip(), str(r.get("Detail Activity", "")).strip()] if x and x != "-"]) or "-"
             end_txt = f" ➔ {r['End Date']}" if str(r.get("End Date", "")).strip() else ""
             cards.append(
@@ -2771,9 +2806,9 @@ def render_todolist_responsive_table(df_show, is_mobile=False):
         st_v = str(r.get("Status Task", "Waiting Update"))
         is_c = bool(r.get("Is_Carry_Over", False))
         is_d = bool(r.get("Is_Duplicate", False))
-        tr_cls = "td-row-done" if st_v == "Done" else ("td-row-carry" if is_c else ("td-row-pend" if "pend" in st_v.lower() else ""))
+        tr_cls = "td-row-done" if st_v == "Done" else ("td-row-stby" if bool(r.get("Is_Standby", False)) else ("td-row-carry" if is_c else ("td-row-pend" if "pend" in st_v.lower() else "")))
         bd_cls = "td-bd-carry" if is_c else ("td-bd-today" if "Hari Ini" in str(r.get("Tipe_Board", "")) else "td-bd-arch")
-        dup_b = ('<span class="td-pill td-bd-dup">⚠️ Double Input</span>' if is_d else "") + ('<span class="td-pill td-bd-pm">🛠️ PM Manual</span>' if bool(r.get("Is_PM", False)) else "")
+        dup_b = ('<span class="td-pill td-bd-dup">⚠️ Double Input</span>' if is_d else "") + ('<span class="td-pill td-bd-pm">🛠️ PM Manual</span>' if bool(r.get("Is_PM", False)) else "") + ('<span class="td-pill td-bd-stby">📡 Standby</span>' if bool(r.get("Is_Standby", False)) else "")
         end_s = str(r.get("End Date", "")).strip()
         tgl_sub = f"Start: {r.get('Start Date', '-')}" + (f"<br>End: {end_s}" if end_s else "")
         act_main = str(r.get("Activity", "")).strip()
@@ -4001,6 +4036,139 @@ def render_pbu_route_map_html(routes_list, hard_access_list=None, map_theme="Dar
     return html_map
 
 # =============================================================================
+# 📦 ENGINE MASTER MATERIAL LOGISTIK (List Name Part Filter.xlsx + CLOUD + MULTI-NOP)
+# =============================================================================
+LOGISTIK_NOP_OPTS = ["Palangkaraya", "Pangkalan Bun"]
+LOGISTIK_KATEGORI_OPTS = [
+    "Filter Oli", "Filter Solar", "Oli Mesin", "Filter Udara",
+    "Water Separator", "Sparepart Genset", "Modul Kontroler", "Material CME", "Lainnya"
+]
+COLS_DATA_LOGISTIK = [
+    "Tanggal", "Tipe Transaksi", "Kategori", "Merek / Nama Barang",
+    "Untuk Genset/Mesin", "Jumlah", "PIC / Pengambil", "Site ID", "Keterangan",
+    "NOP", "Part Number"
+]
+COLS_MASTER_MATERIAL = ["Kategori", "Merk_Genset", "Part_Number", "Nama_Material", "Satuan", "Sumber"]
+
+DEFAULT_PART_FILTER_CATALOG = [
+    {"Kategori": "Oli Mesin", "Merk_Genset": "Oli Meditrans (Umum)", "Part_Number": "Meditran S40", "Nama_Material": "Oli Meditrans — Meditran S40", "Satuan": "Liter", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "DEUTZ", "Part_Number": "Donalson P551251", "Nama_Material": "Filter Oli DEUTZ — Donalson P551251", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "KOMATSU", "Part_Number": "Donalson P551251", "Nama_Material": "Filter Oli KOMATSU — Donalson P551251", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "PERKINS", "Part_Number": "Sakura C-1142", "Nama_Material": "Filter Oli PERKINS — Sakura C-1142", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "OLYMPIAN GEP", "Part_Number": "Sakura C-1142", "Nama_Material": "Filter Oli OLYMPIAN GEP — Sakura C-1142", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "KUBOTA KJT & KUBOTA SQ & Denyo", "Part_Number": "Sakura C-1804/Aegis 15208-W1190", "Nama_Material": "Filter Oli KUBOTA KJT & SQ & Denyo — Sakura C-1804/Aegis 15208-W1190", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "CUMIN", "Part_Number": "Donalson P558616", "Nama_Material": "Filter Oli CUMIN — Donalson P558616", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "Leroy Somer", "Part_Number": "Donalson P559418", "Nama_Material": "Filter Oli Leroy Somer — Donalson P559418", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "BOUNDOIN", "Part_Number": "SFO 7195", "Nama_Material": "Filter Oli BOUNDOIN — SFO 7195", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "DENYO", "Part_Number": "Sakura C-1804", "Nama_Material": "Filter Oli DENYO — Sakura C-1804", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "HIDIER", "Part_Number": "JX0810B", "Nama_Material": "Filter Oli HIDIER — JX0810B", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Oli", "Merk_Genset": "YANMAR", "Part_Number": "129150-35152", "Nama_Material": "Filter Oli YANMAR — 129150-35152", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "DEUTZ", "Part_Number": "Donalson P553004", "Nama_Material": "Filter Solar DEUTZ — Donalson P553004", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "KOMATSU", "Part_Number": "Donalson J86-20220", "Nama_Material": "Filter Solar KOMATSU — Donalson J86-20220", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "PERKINS", "Part_Number": "Sakura FC-1702", "Nama_Material": "Filter Solar PERKINS — Sakura FC-1702", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "KUBOTA KJT", "Part_Number": "Donalson J86-20220", "Nama_Material": "Filter Solar KUBOTA KJT — Donalson J86-20220", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "KUBOTA SQ & DENYO", "Part_Number": "Sakura F-5210/JFE-88015", "Nama_Material": "Filter Solar KUBOTA SQ & DENYO — Sakura F-5210/JFE-88015", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "CUMIN", "Part_Number": "Donalson P553004", "Nama_Material": "Filter Solar CUMIN — Donalson P553004", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "Leroy Somer", "Part_Number": "Donalson P553004", "Nama_Material": "Filter Solar Leroy Somer — Donalson P553004", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "BOUNDOIN", "Part_Number": "SFF 0731", "Nama_Material": "Filter Solar BOUNDOIN — SFF 0731", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "OLYMPIAN GEP", "Part_Number": "Sakura FC-1702", "Nama_Material": "Filter Solar OLYMPIAN GEP — Sakura FC-1702", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "HIDIER", "Part_Number": "Donalson J86-20220", "Nama_Material": "Filter Solar HIDIER — Donalson J86-20220", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "YANMAR", "Part_Number": "119802-55800", "Nama_Material": "Filter Solar YANMAR — 119802-55800", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "DEUTZ (Tipe 2)", "Part_Number": "C-15300", "Nama_Material": "Filter Solar DEUTZ — C-15300", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "BOUNDOIN (Tipe 2)", "Part_Number": "JAE88135", "Nama_Material": "Filter Solar BOUNDOIN — JAE88135", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "KUBOTA (Tipe 2)", "Part_Number": "17531-11080", "Nama_Material": "Filter Solar KUBOTA — 17531-11080", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "KOMATSU (Tipe 2)", "Part_Number": "SFF073", "Nama_Material": "Filter Solar KOMATSU — SFF073", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+    {"Kategori": "Filter Solar", "Merk_Genset": "PERKINS & OLYMPIAN GEP (Tipe 2)", "Part_Number": "135-326-206", "Nama_Material": "Filter Solar PERKINS & OLYMPIAN GEP — 135-326-206", "Satuan": "Pcs", "Sumber": "List Name Part Filter"},
+]
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _parse_part_filter_excel_cached(path, stamp):
+    df_raw = read_excel_safe_raw(path, sheet_name=0, header=None)
+    items = []
+    cur_kat = "Filter Oli"
+    solar_sec_cnt = 0
+    for r_i in range(len(df_raw)):
+        c0 = _clean_cell_str(df_raw.iat[r_i, 0]) if df_raw.shape[1] > 0 else ""
+        c1 = _clean_cell_str(df_raw.iat[r_i, 1]) if df_raw.shape[1] > 1 else ""
+        c2 = _clean_cell_str(df_raw.iat[r_i, 2]) if df_raw.shape[1] > 2 else ""
+        if not c1 or c1.lower().startswith("material/merk"):
+            continue
+        if not c0 and not c2:
+            c1_u = c1.upper()
+            if "FILTER OLI" in c1_u:
+                cur_kat = "Filter Oli"
+            elif "FILTER SOLAR" in c1_u:
+                solar_sec_cnt += 1
+                cur_kat = "Filter Solar"
+            elif "FILTER UDARA" in c1_u:
+                cur_kat = "Filter Udara"
+            elif "WATER SEPARATOR" in c1_u:
+                cur_kat = "Water Separator"
+            elif "OLI" in c1_u:
+                cur_kat = "Oli Mesin"
+            else:
+                cur_kat = c1.title()
+            continue
+        if not c2:
+            continue
+        kat_item = "Oli Mesin" if ("oli" in c1.lower() or "meditran" in c2.lower()) else cur_kat
+        sat_item = "Liter" if kat_item == "Oli Mesin" else "Pcs"
+        merk_disp = c1 + (" (Tipe 2)" if (kat_item == "Filter Solar" and solar_sec_cnt >= 2) else "")
+        nama_mat = f"{c1} — {c2}" if kat_item == "Oli Mesin" else f"{kat_item} {c1} — {c2}"
+        items.append({
+            "Kategori": kat_item,
+            "Merk_Genset": merk_disp,
+            "Part_Number": c2,
+            "Nama_Material": nama_mat,
+            "Satuan": sat_item,
+            "Sumber": os.path.basename(path)
+        })
+    return items
+
+def load_logistik_material_catalog():
+    """Memuat katalog dropdown material Logistik: List Name Part Filter.xlsx (fallback built-in) + tambahan manual di Cloud ('Master_Material_Logistik')."""
+    base_items = []
+    pf_path = _find_first_existing(["List Name Part Filter.xlsx"], "*Part Filter*.xlsx")
+    if pf_path:
+        try:
+            stt = os.stat(pf_path)
+            base_items = _parse_part_filter_excel_cached(pf_path, (stt.st_mtime_ns, stt.st_size))
+        except Exception:
+            base_items = []
+    if not base_items:
+        base_items = [dict(x) for x in DEFAULT_PART_FILTER_CATALOG]
+
+    df_cloud_mat, _ = gsheet_read_df("Master_Material_Logistik", COLS_MASTER_MATERIAL)
+    seen = set()
+    merged = []
+    for it in base_items:
+        k = (str(it.get("Kategori", "")).strip().lower(), str(it.get("Part_Number", "")).strip().lower(), str(it.get("Merk_Genset", "")).strip().lower())
+        if k not in seen:
+            seen.add(k)
+            merged.append(it)
+
+    if not df_cloud_mat.empty:
+        for _, rw in df_cloud_mat.iterrows():
+            nm = _clean_cell_str(rw.get("Nama_Material"))
+            pn = _clean_cell_str(rw.get("Part_Number"))
+            mg = _clean_cell_str(rw.get("Merk_Genset"))
+            kt = _clean_cell_str(rw.get("Kategori")) or "Lainnya"
+            if not nm and not pn:
+                continue
+            k = (kt.lower(), pn.lower(), mg.lower())
+            if k not in seen:
+                seen.add(k)
+                merged.append({
+                    "Kategori": kt,
+                    "Merk_Genset": mg or "-",
+                    "Part_Number": pn or "-",
+                    "Nama_Material": nm or f"{kt} {mg} — {pn}",
+                    "Satuan": _clean_cell_str(rw.get("Satuan")) or ("Liter" if kt == "Oli Mesin" else "Pcs"),
+                    "Sumber": _clean_cell_str(rw.get("Sumber")) or "Manual Cloud"
+                })
+    return pd.DataFrame(merged, columns=COLS_MASTER_MATERIAL)
+
+# =============================================================================
 # 💠 INTERNAL FUNGSI SiSAVA — Sistem Service Variable Activity
 # =============================================================================
 import hashlib as _hl
@@ -4014,12 +4182,17 @@ SV_MENU = "💠 SiSAVA"
 SV_AREAS = ["KALIMANTAN", "SULAWESI", "PUMA"]
 SV_NOPS = ["PALANGKA RAYA", "PANGKALAN BUN"]
 SV_PRICELIST_PATTERNS = ["Summary*Final*Price*.xlsx", "*Shoping*List*.xlsx", "*Shopping*List*.xlsx"]
+SV_ENOM_PATTERNS = ["*Shopping*List*ENOM*.xlsx", "*ENOM*2.O*.xlsx", "*ENOM*2.0*.xlsx", "*Triple-E*.xlsx"]
+SV_SUMMARY_PATTERNS = ["Summary*Final*Price*.xlsx", "*Varcost*.xlsx"]
 SV_LOCAL_DB = "sisava_local_db.json"        
 SV_ALLOW_SELF_APPROVE = False               
 
-# Parameter hitung sesuai dengan logika Bapak
-# - f_mat: Harga KUT = Harga 3E x f_mat
-# - hpp_pct: HPP = Harga KUT x hpp_pct
+# Parameter hitung sesuai kontrak resmi:
+# - File Shopping List ENOM 2.0 = Harga Tagihan 3E ke Telkomsel
+# - File Summary Final Price    = Harga Tagihan KUT ke 3E (dan kolom Mitra = HPP)
+# - Jika hanya salah satu harga tersedia:
+#     Harga 3E -> Tsel = Harga KUT / faktor   (dan sebaliknya Harga KUT = Harga 3E x faktor)
+# - HPP Lapangan = Harga KUT x hpp_pct (85%)
 SV_PARAMS_DEFAULT = dict(
     f_mat=0.92, f_jasa=0.85, hpp_pct=0.85, fee_3e=0.0, fee_kut=0.0, biaya_lain=0.0,
     com_rate=0.075, com_bulan=3.0, pph=0.0285
@@ -4052,7 +4225,7 @@ SV_PERMS = {
 SV_URGENSI = ["Normal", "Penting", "Urgent", "Emergency"]
 SV_STATUS_TIKET = ["Open", "On Progress", "Menunggu Approval Telkomsel", "Closed"]
 
-SV_RAB_COLS = ["rab_id", "ticket_no", "nop", "area", "kota", "tgl_pengajuan", "dibuat_oleh", "nama_pembuat", "jabatan_pembuat", "status",
+SV_RAB_COLS = ["rab_id", "ticket_no", "nop", "area", "kota", "tgl_pengajuan", "due_time", "dibuat_oleh", "nama_pembuat", "jabatan_pembuat", "status",
                "tot_tsel", "tot_rev", "tot_hpp", "margin", "gpm", "net", "payload", "evidence_rab",
                "spv_oleh", "spv_nama", "spv_jabatan", "spv_at", "spv_catatan", "mgr_oleh", "mgr_nama", "mgr_jabatan", "mgr_at", "mgr_catatan",
                "sva", "sva_oleh", "sva_at", "kerja_catatan", "kerja_urls", "kerja_oleh", "kerja_at",
@@ -4073,88 +4246,233 @@ def sv_tgl_id(d):
 def sv_now(): return _dtm.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 def sv_guess_jenis(desc): return "Jasa" if any(k in str(desc).lower() for k in SV_JASA_KW) else "Material"
 
-def sv_find_pricelist():
+def _sv_find_by_patterns(patterns):
     import os as _os
-    bases = [_os.getcwd()]
-    for b in bases:
-        for pat in SV_PRICELIST_PATTERNS:
-            hits = sorted(_glob.glob(_os.path.join(b, pat)))
-            hits = [h for h in hits if "~$" not in h]
-            if hits: return hits[0]
+    base = _os.getcwd()
+    for pat in patterns:
+        hits = [h for h in sorted(_glob.glob(_os.path.join(base, pat))) if "~$" not in h]
+        if hits:
+            return hits[0]
     return None
 
-def sv_parse_pricelist(df):
-    items, cat = [], "Umum"
-    n = len(df)
-    
-    col_desc = 1
-    col_uom = 2
-    col_kali = 5
-    
-    for c in range(df.shape[1]):
-        val = str(df.iat[0, c]).upper()
-        if "DESCRIP" in val or "DESKRIPSI" in val: col_desc = c
-        elif "UOM" in val or "SATUAN" in val: col_uom = c
-        elif "KALIMANTAN" in val: col_kali = c
+def sv_find_pricelist_files():
+    """Mencari kedua file resmi: (path_enom_3e_to_tsel, path_summary_kut_to_3e)."""
+    p_enom = _sv_find_by_patterns(SV_ENOM_PATTERNS)
+    p_sum = _sv_find_by_patterns(SV_SUMMARY_PATTERNS)
+    return p_enom, p_sum
 
-    for r in range(3, n):
+def sv_find_pricelist():
+    p_enom, p_sum = sv_find_pricelist_files()
+    return p_sum or p_enom
+
+def _sv_norm_key(s):
+    return re.sub(r"\s+", " ", str(s or "").strip().lower())
+
+def _sv_norm_loose(s):
+    return re.sub(r"[^a-z0-9]+", "", str(s or "").strip().lower())
+
+def _sv_parse_enom_df(df):
+    """Parser Shopping List ENOM 2.0 (Harga Tagihan 3E -> Telkomsel)."""
+    items, cat = [], "Umum"
+    col_desc, col_uom, col_kal, col_rem = 1, 2, 3, 4
+    for r_h in range(min(4, len(df))):
+        for c in range(df.shape[1]):
+            val = str(df.iat[r_h, c]).upper()
+            if "DESKRIPSI" in val or "DESCRIP" in val: col_desc = c
+            elif "SATUAN" in val or "UOM" in val: col_uom = c
+            elif "KALIMANTAN" in val: col_kal = c
+            elif "REMARK" in val: col_rem = c
+
+    for r in range(2, len(df)):
         def g(c):
             try: v = df.iat[r, c]
-            except: return None
+            except Exception: return None
             return None if (v is None or (isinstance(v, float) and v != v)) else v
-            
-        a = g(0)
-        b = g(col_desc)
-        
+        a, b = g(0), g(col_desc)
         if b is None or str(b).strip() == "":
-            if isinstance(a, str) and a.strip() not in ("", "-", "xxx", "NO"): cat = a.strip()
+            if isinstance(a, str) and a.strip() not in ("", "-", "No", "NO"):
+                cat = a.strip()
             continue
-            
-        price, ket = {}, ""
-        v = g(col_kali)
-        if isinstance(v, (int, float)) and not isinstance(v, bool): price["KALIMANTAN"] = float(v)
-        elif isinstance(v, str) and v.strip() not in ("", "-"): ket = v.strip()
-            
         desc = " ".join(str(b).split())
-        items.append(dict(uid=f"{a if a is not None else 'x'}-{r}", no=a, cat=cat, desc=desc, uom=str(g(col_uom) or "").strip(),
-                          price=price, ket=ket, jenis=sv_guess_jenis(desc)))
+        if desc.upper() in ("DESKRIPSI", "DESCRIPTION"):
+            continue
+        v_k = g(col_kal)
+        rem = str(g(col_rem) or "").strip()
+        p_tsel = {}
+        ket = rem
+        if isinstance(v_k, (int, float)) and not isinstance(v_k, bool):
+            fv = float(v_k)
+            if 0 < fv <= 1.0:
+                ket = f"{fv*100:.0f}% Management Fee" + (f" ({rem})" if rem else "")
+            elif fv > 1.0:
+                p_tsel["KALIMANTAN"] = fv
+        elif isinstance(v_k, str) and v_k.strip() not in ("", "-"):
+            ket = v_k.strip()
+        items.append(dict(
+            uid=f"enom-{a if a is not None else 'x'}-{r}", no=a, cat=cat, desc=desc,
+            uom=str(g(col_uom) or "").strip(), price_tsel=p_tsel, ket=ket, jenis=sv_guess_jenis(desc)
+        ))
+    return items
+
+def _sv_parse_summary_df(df):
+    """Parser Summary Final Price Shoping List Varcost (Harga Tagihan KUT -> 3E & Mitra/HPP)."""
+    items, cat = [], "Umum"
+    col_desc, col_uom, col_kal, col_sul, col_pum, col_mitra = 1, 2, 5, 6, 7, 12
+    for r_h in range(min(4, len(df))):
+        for c in range(df.shape[1]):
+            val = str(df.iat[r_h, c]).strip().upper()
+            if "DESCRIP" in val or "DESKRIPSI" in val: col_desc = c
+            elif val in ("UOM", "SATUAN"): col_uom = c
+            elif val == "KALIMANTAN" and c < 9: col_kal = c
+            elif val == "SULAWESI" and c < 9: col_sul = c
+            elif val == "PUMA" and c < 9: col_pum = c
+            elif val == "MITRA": col_mitra = c
+
+    for r in range(3, len(df)):
+        def g(c):
+            try: v = df.iat[r, c]
+            except Exception: return None
+            return None if (v is None or (isinstance(v, float) and v != v)) else v
+        a, b = g(0), g(col_desc)
+        if b is None or str(b).strip() == "":
+            if isinstance(a, str) and a.strip() not in ("", "-", "xxx", "NO"):
+                cat = a.strip()
+            continue
+        desc = " ".join(str(b).split())
+        price_kut, ket = {}, ""
+        for area_k, col_a in (("KALIMANTAN", col_kal), ("SULAWESI", col_sul), ("PUMA", col_pum)):
+            va = g(col_a)
+            if isinstance(va, (int, float)) and not isinstance(va, bool) and float(va) > 1.0:
+                price_kut[area_k] = float(va)
+            elif area_k == "KALIMANTAN" and isinstance(va, str) and va.strip() not in ("", "-"):
+                ket = va.strip()
+        v_m = g(col_mitra)
+        hpp_m = float(v_m) if (isinstance(v_m, (int, float)) and not isinstance(v_m, bool) and float(v_m) > 1.0) else None
+        items.append(dict(
+            uid=f"sum-{a if a is not None else 'x'}-{r}", no=a, cat=cat, desc=desc,
+            uom=str(g(col_uom) or "").strip(), price_kut=price_kut, price_hpp=hpp_m, ket=ket, jenis=sv_guess_jenis(desc)
+        ))
     return items
 
 @st.cache_data(show_spinner=False, max_entries=4)
-def _sv_load_pricelist(path, stamp):
-    try: df = read_excel_cached(path, sheet_name="List (2)", header=None)
-    except: 
-        try: df = read_excel_cached(path, sheet_name="Sheet1", header=None)
-        except: df = pd.read_excel(path, header=None)
-    return sv_parse_pricelist(df)
+def _sv_load_dual_pricelist(p_enom, st_enom, p_sum, st_sum):
+    enom_items = []
+    if p_enom:
+        try:
+            df_e = read_excel_cached(p_enom, sheet_name="Sheet1", header=None)
+        except Exception:
+            df_e = read_excel_safe_raw(p_enom, sheet_name=0, header=None)
+        enom_items = _sv_parse_enom_df(df_e)
+
+    sum_items = []
+    if p_sum:
+        try:
+            df_s = read_excel_cached(p_sum, sheet_name="List (2)", header=None)
+        except Exception:
+            try:
+                df_s = read_excel_cached(p_sum, sheet_name="List", header=None)
+            except Exception:
+                df_s = read_excel_safe_raw(p_sum, sheet_name=0, header=None)
+        sum_items = _sv_parse_summary_df(df_s)
+
+    enom_by_exact = {_sv_norm_key(it["desc"]): it for it in enom_items}
+    enom_by_loose = {_sv_norm_loose(it["desc"]): it for it in enom_items}
+    used_enom = set()
+
+    merged = []
+    for s_it in sum_items:
+        nk = _sv_norm_key(s_it["desc"])
+        nl = _sv_norm_loose(s_it["desc"])
+        e_hit = enom_by_exact.get(nk) or enom_by_loose.get(nl)
+        p_tsel = {}
+        src_lbl = "Summary Final Price (KUT→3E)"
+        if e_hit:
+            used_enom.add(_sv_norm_key(e_hit["desc"]))
+            p_tsel = dict(e_hit.get("price_tsel") or {})
+            src_lbl = "ENOM 2.0 (3E→Tsel) + Summary Final (KUT→3E)"
+        merged.append(dict(
+            uid=s_it["uid"], no=s_it["no"], cat=s_it["cat"], desc=s_it["desc"],
+            uom=s_it["uom"] or (e_hit["uom"] if e_hit else ""),
+            price_tsel=p_tsel,
+            price_kut=dict(s_it["price_kut"]),
+            price_hpp=s_it["price_hpp"],
+            price=dict(s_it["price_kut"]),  # backward compatibility
+            ket=s_it["ket"] or (e_hit["ket"] if e_hit else ""),
+            jenis=s_it["jenis"],
+            source=src_lbl
+        ))
+
+    for e_it in enom_items:
+        if _sv_norm_key(e_it["desc"]) in used_enom:
+            continue
+        merged.append(dict(
+            uid=e_it["uid"], no=e_it["no"], cat=e_it["cat"], desc=e_it["desc"],
+            uom=e_it["uom"],
+            price_tsel=dict(e_it["price_tsel"]),
+            price_kut={},
+            price_hpp=None,
+            price=dict(e_it["price_tsel"]),
+            ket=e_it["ket"],
+            jenis=e_it["jenis"],
+            source="ENOM 2.0 (3E→Tsel)"
+        ))
+    return merged
 
 def sv_pricelist():
     import os as _os
-    p = sv_find_pricelist()
-    if not p: return [], None
-    stt = _os.stat(p)
-    return _sv_load_pricelist(p, (stt.st_mtime_ns, stt.st_size)), p
+    p_enom, p_sum = sv_find_pricelist_files()
+    if not p_enom and not p_sum:
+        return [], None
+    st_e = (_os.stat(p_enom).st_mtime_ns, _os.stat(p_enom).st_size) if p_enom else None
+    st_s = (_os.stat(p_sum).st_mtime_ns, _os.stat(p_sum).st_size) if p_sum else None
+    items = _sv_load_dual_pricelist(p_enom, st_e, p_sum, st_s)
+    lbl_parts = []
+    if p_enom: lbl_parts.append(f"3E→Tsel: {_os.path.basename(p_enom)}")
+    if p_sum: lbl_parts.append(f"KUT→3E: {_os.path.basename(p_sum)}")
+    return items, " | ".join(lbl_parts)
 
 def sv_params(p=None):
     d = dict(SV_PARAMS_DEFAULT)
     if p: d.update({k: _sv_num(v) for k, v in p.items() if k in d})
     if d["f_mat"] <= 0: d["f_mat"] = SV_PARAMS_DEFAULT["f_mat"]
+    if d["f_jasa"] <= 0: d["f_jasa"] = SV_PARAMS_DEFAULT["f_jasa"]
     return d
 
 def sv_line_calc(line, p):
-    qty, ht = _sv_num(line.get("qty")), _sv_num(line.get("harga_tsel")) # Harga dasar = Tagihan 3E ke Tsel
-    hk = line.get("harga_kut") # Tagihan KUT ke 3E
-    
-    if hk is None or hk == "":
-        hk = ht * p["f_mat"] if line.get("jenis") == "Material" else ht * p["f_jasa"]
-    hk = _sv_num(hk)
-    
-    hp = line.get("hpp") # HPP Lapangan
-    hp = hk * p["hpp_pct"] if (hp is None or hp == "") else _sv_num(hp)
-    
+    """Perhitungan lurus:
+    - Harga Tagihan 3E -> Telkomsel (harga_tsel): dari Shopping List ENOM 2.0; jika kosong, dihitung NAIK dari Tagihan KUT -> 3E (harga_kut / faktor).
+    - Harga Tagihan KUT -> 3E (harga_kut): dari Summary Final Price; jika kosong, dihitung dari Harga 3E -> Telkomsel (harga_tsel * faktor).
+    - HPP Lapangan (hpp): dari kolom Mitra atau harga_kut * hpp_pct (85%).
+    """
+    qty = _sv_num(line.get("qty"))
+    fac = p["f_mat"] if line.get("jenis") == "Material" else p["f_jasa"]
+    if fac <= 0:
+        fac = 0.92
+
+    raw_ht = line.get("harga_tsel")
+    raw_hk = line.get("harga_kut")
+    has_ht = raw_ht is not None and raw_ht != "" and _sv_num(raw_ht) > 0
+    has_hk = raw_hk is not None and raw_hk != "" and _sv_num(raw_hk) > 0
+
+    if has_ht and has_hk:
+        ht = _sv_num(raw_ht)
+        hk = _sv_num(raw_hk)
+    elif has_hk and not has_ht:
+        hk = _sv_num(raw_hk)
+        ht = hk / fac
+    elif has_ht and not has_hk:
+        ht = _sv_num(raw_ht)
+        hk = ht * fac
+    else:
+        ht, hk = 0.0, 0.0
+
+    raw_hp = line.get("hpp")
+    has_hp = raw_hp is not None and raw_hp != "" and _sv_num(raw_hp) > 0
+    hp = _sv_num(raw_hp) if has_hp else (hk * p["hpp_pct"])
+
     sub_t = ht * qty; fee_t = sub_t * p["fee_3e"]
     sub_k = hk * qty; fee_k = sub_k * p["fee_kut"]
-    
+
     return dict(qty=qty, harga_tsel=ht, harga_kut=hk, hpp_unit=hp, sub_tsel=sub_t, fee_tsel=fee_t, tot_tsel=sub_t + fee_t,
                 sub_kut=sub_k, fee_kut=fee_k, rev=sub_k + fee_k, hpp=hp * qty)
 
@@ -4224,7 +4542,7 @@ def sv_build_xlsx(rab, calc, meta=None, images=None):
     put("A4", "No. Ticket", bold=True, size=14, brd=False); put("C4", ": " + str(rab.get("ticket", "")), bold=True, size=14, brd=False)
     if meta.get("rab_id"):
         put("N3", "No. Dokumen", size=10, italic=True, brd=False); put("Q3", ": " + meta["rab_id"], size=10, italic=True, brd=False)
-        put("N4", "Status", size=10, italic=True, brd=False); put("Q4", ": " + str(meta.get("status", "")), size=10, italic=True, brd=False)
+        put("N4", "Status / Due", size=10, italic=True, brd=False); put("Q4", ": " + str(meta.get("status", "")) + (f" | Due: {rab.get('due_time')}" if rab.get("due_time") else ""), size=10, italic=True, brd=False)
     heads = ["NO", "SITE ID", "SITE NAME", "PEKERJAAN", "SL", "Pekerjaan", "SL", "HARGA 3E (Tsel)", "QTY", "Sub Total", "Fee", "Nilai Fee", "TOTAL",
              "HARGA KUT (3E)", "QTY", "Sub Total", "Fee", "Nilai Fee", "TOTAL REVENUE", "NILAI HPP", "TOTAL HPP"]
     for i, t in enumerate(heads):
@@ -4335,11 +4653,76 @@ def sv_rab_filename(rab, rab_id=""):
     import re as _re
     base = "RAB_%s_%s" % (rab.get("ticket") or rab_id or "SVA", (rab.get("sites") or [{}])[0].get("site_name", ""))
     return _re.sub(r"[^A-Za-z0-9_.-]+", "_", base).strip("_")[:120] + ".xlsx"
+def _sv_extract_meta(rec):
+    """Mengekstrak Site ID, Nama Pekerjaan, Due Time Ticket & Status SLA dari record SiSAVA (kompatibel data lama & baru)."""
+    rab = _sv_jload(rec.get("payload"), {}) or {}
+    sva = _sv_jload(rec.get("sva"), {}) or {}
+    sites = rab.get("sites") or []
+    sids = []
+    jobs = []
+    for s in sites:
+        sid = str(s.get("site_id", "")).strip().upper()
+        if sid and sid not in sids:
+            sids.append(sid)
+        job = str(s.get("pekerjaan", "")).strip()
+        if job and job not in jobs:
+            jobs.append(job)
+    if not jobs and sva.get("keperluan"):
+        jobs.append(str(sva.get("keperluan")).strip())
+
+    due = str(rec.get("due_time") or rab.get("due_time") or sva.get("tgl_rencana") or "").strip()
+    st_val = str(rec.get("status", ""))
+    sla_lbl = "⚪ Belum Diset"
+    sla_code = "NONE"
+    if st_val == S_DONE:
+        sla_lbl = "✅ Selesai (SAH)"
+        sla_code = "DONE"
+    elif due and due not in ("-", "None", "nan"):
+        dt_due = pd.to_datetime(due, errors="coerce")
+        if pd.notna(dt_due):
+            # Jika hanya tanggal (YYYY-MM-DD), anggap batas akhir jam 23:59
+            if len(due) <= 10:
+                dt_due = dt_due + pd.Timedelta(hours=23, minutes=59)
+            diff_hrs = (dt_due - pd.Timestamp.now()).total_seconds() / 3600.0
+            if diff_hrs < 0:
+                od_h = abs(diff_hrs)
+                sla_lbl = f"🔴 Overdue ({int(od_h // 24)}h)" if od_h >= 24 else f"🔴 Overdue ({int(od_h)}j)"
+                sla_code = "OVERDUE"
+            elif diff_hrs <= 24:
+                sla_lbl = f"🟠 Urgent ({int(max(1, diff_hrs))}j lagi)"
+                sla_code = "URGENT"
+            elif diff_hrs <= 72:
+                sla_lbl = f"🟡 H-{int(diff_hrs // 24) + 1}"
+                sla_code = "SOON"
+            else:
+                sla_lbl = f"🟢 Aman ({int(diff_hrs // 24)}h lagi)"
+                sla_code = "SAFE"
+
+    return {
+        "site_ids": ", ".join(sids) if sids else "-",
+        "pekerjaan": " | ".join(jobs) if jobs else "-",
+        "due_time": due if due else "-",
+        "sla_label": sla_lbl,
+        "sla_code": sla_code
+    }
+
 def sv_rekap_xlsx(recs):
-    rows = [{"No. RAB": r.get("rab_id"), "Tiket": r.get("ticket_no"), "NOP": r.get("nop"), "Tgl Pengajuan": r.get("tgl_pengajuan"),
-             "Pembuat": r.get("nama_pembuat"), "Status": r.get("status"), "Total ke Telkomsel": _sv_num(r.get("tot_tsel")),
-             "Total Revenue KUT": _sv_num(r.get("tot_rev")), "Total HPP Lapangan": _sv_num(r.get("tot_hpp")), "Margin": _sv_num(r.get("margin")),
-             "GPM": _sv_num(r.get("gpm")), "Margin Bersih": _sv_num(r.get("net")), "SPV": r.get("spv_nama"), "Manager": r.get("mgr_nama")} for r in recs]
+    rows = []
+    for r in recs:
+        m = _sv_extract_meta(r)
+        rows.append({
+            "No. RAB": r.get("rab_id"), "Tiket": r.get("ticket_no"),
+            "Site ID": m["site_ids"], "Nama Pekerjaan": m["pekerjaan"],
+            "Due Time Ticket": m["due_time"], "Status SLA": m["sla_label"],
+            "NOP": r.get("nop"), "Tgl Pengajuan": r.get("tgl_pengajuan"),
+            "Pembuat": r.get("nama_pembuat"), "Status": r.get("status"),
+            "Tagihan 3E ke Telkomsel": _sv_num(r.get("tot_tsel")),
+            "Tagihan KUT ke 3E (Revenue)": _sv_num(r.get("tot_rev")),
+            "Total HPP Lapangan": _sv_num(r.get("tot_hpp")),
+            "Margin": _sv_num(r.get("margin")), "GPM": _sv_num(r.get("gpm")),
+            "Margin Bersih": _sv_num(r.get("net")),
+            "SPV": r.get("spv_nama"), "Manager": r.get("mgr_nama")
+        })
     buf = _io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         pd.DataFrame(rows).to_excel(xw, sheet_name="Rekap SiSAVA", index=False)
@@ -4609,7 +4992,7 @@ def sv_transition(rec, action, user, note="", data=None):
 
 def sv_rab_to_record(rab, calc, user, rab_id, evidence_urls, kota=None):
     return {"rab_id": rab_id, "ticket_no": rab.get("ticket", ""), "nop": rab.get("nop", ""), "area": rab.get("area", ""), "kota": rab.get("kota", ""),
-            "tgl_pengajuan": sv_now(), "dibuat_oleh": user["username"], "nama_pembuat": user["nama"], "jabatan_pembuat": user.get("jabatan", ""),
+            "tgl_pengajuan": sv_now(), "due_time": rab.get("due_time", ""), "dibuat_oleh": user["username"], "nama_pembuat": user["nama"], "jabatan_pembuat": user.get("jabatan", ""),
             "status": S_RAB_SPV, "tot_tsel": round(calc["tot_tsel"], 2), "tot_rev": round(calc["tot_rev"], 2), "tot_hpp": round(calc["tot_hpp"], 2),
             "margin": round(calc["margin"], 2), "gpm": round(calc["gpm"], 6), "net": round(calc["net"], 2), "payload": _sv_json(rab),
             "evidence_rab": _sv_json(evidence_urls), "revisi": 0, "updated_at": sv_now()}
@@ -4660,7 +5043,9 @@ def _sv_new_site():
 def _sv_form_reset():
     ss = st.session_state
     for k in [k for k in list(ss.keys()) if str(k).startswith("svw_") or str(k).startswith("svl_")]: ss.pop(k, None)
-    ss["sv_form"] = {"nop": SV_NOPS[0], "ticket": "", "area": "KALIMANTAN", "kota": "Balikpapan", "tanggal": _dtm.date.today().isoformat(),
+    def_due = (_dtm.date.today() + _dtm.timedelta(days=3)).isoformat() + " 17:00"
+    ss["sv_form"] = {"nop": SV_NOPS[0], "ticket": "", "area": "KALIMANTAN", "kota": "Palangka Raya",
+                     "tanggal": _dtm.date.today().isoformat(), "due_time": def_due,
                      "params": dict(SV_PARAMS_DEFAULT), "sites": [_sv_new_site()], "evidence": [], "catatan": "", "edit_id": None, "old_urls": [], "ver": 0}
 
 def _sv_form_load(rec):
@@ -4668,19 +5053,21 @@ def _sv_form_load(rec):
     rab = _sv_jload(rec.get("payload"), {}) or {}
     f = st.session_state["sv_form"]
     f.update(nop=rab.get("nop", f["nop"]), ticket=rab.get("ticket", ""), area=rab.get("area", f["area"]), kota=rab.get("kota", f["kota"]),
-             tanggal=rab.get("tanggal", f["tanggal"]), edit_id=rec["rab_id"], old_urls=_sv_jload(rec.get("evidence_rab"), []) or [])
+             tanggal=rab.get("tanggal", f["tanggal"]), due_time=rec.get("due_time") or rab.get("due_time") or f["due_time"],
+             edit_id=rec["rab_id"], old_urls=_sv_jload(rec.get("evidence_rab"), []) or [])
     f["params"] = sv_params(rab.get("params"))
     f["sites"] = []
     for s in rab.get("sites", []):
         s = dict(s); s["uid"] = _pysecrets.token_hex(3); s.setdefault("items", [])
-        for ln in s["items"]: ln.setdefault("sec", "A"); ln.setdefault("harga_tsel", None); ln.setdefault("hpp", None)
+        for ln in s["items"]: ln.setdefault("sec", "A"); ln.setdefault("harga_tsel", None); ln.setdefault("harga_kut", None); ln.setdefault("hpp", None)
         f["sites"].append(s)
     f["sites"] = f["sites"] or [_sv_new_site()]
     st.session_state["sv_nav"] = "➕ Pengajuan RAB"
     st.session_state["sv_flash"] = "Data %s dimuat ke form. Perbaiki lalu ajukan ulang." % rec["rab_id"]
 
 def _sv_rab_from_form(f):
-    return {"nop": f["nop"], "ticket": f["ticket"].strip(), "area": f["area"], "kota": f["kota"], "tanggal": f["tanggal"],
+    return {"nop": f["nop"], "ticket": f["ticket"].strip(), "area": f["area"], "kota": f["kota"],
+            "tanggal": f["tanggal"], "due_time": str(f.get("due_time", "")).strip(),
             "params": dict(f["params"]), "sites": [{k: s[k] for k in ("site_id", "site_name", "pekerjaan", "items")} for s in f["sites"]]}
 
 def _sv_add_a(uid):
@@ -4688,21 +5075,35 @@ def _sv_add_a(uid):
     s = next((x for x in f["sites"] if x["uid"] == uid), None)
     item = (ss.get("svl_%s" % uid) or {}).get(ss.get("svw_pick_%s" % uid))
     if not s or not item: return
-    price = item["price"].get(f["area"])
-    s["items"].append({"sec": "A", "jenis": item["jenis"], "desc": item["desc"], "uom": item["uom"], "qty": _sv_num(ss.get("svw_qty_%s" % uid, 1)) or 1.0,
-                       "harga_tsel": float(price or 0.0), "harga_kut": None, "hpp": None, "ref": item["uid"]})
+    # LURUS & AKURAT: ENOM 2.0 -> harga_tsel (3E->Tsel), Summary Final Price -> harga_kut (KUT->3E) & price_hpp (Mitra)
+    p_tsel = (item.get("price_tsel") or {}).get(f["area"])
+    p_kut = (item.get("price_kut") or {}).get(f["area"])
+    p_hpp = item.get("price_hpp") if f["area"] == "KALIMANTAN" else None
+    s["items"].append({
+        "sec": "A", "jenis": item["jenis"], "desc": item["desc"], "uom": item["uom"],
+        "qty": _sv_num(ss.get("svw_qty_%s" % uid, 1)) or 1.0,
+        "harga_tsel": float(p_tsel) if (p_tsel is not None and p_tsel > 0) else None,
+        "harga_kut": float(p_kut) if (p_kut is not None and p_kut > 0) else None,
+        "hpp": float(p_hpp) if (p_hpp is not None and p_hpp > 0) else None,
+        "ref": item["uid"]
+    })
     f["ver"] += 1
-    if price is None: ss["sv_flash"] = "!Item ini tidak punya harga tetap (%s). Isi harga di tabel." % (item["ket"] or "harga manual")
+    if p_tsel is None and p_kut is None:
+        ss["sv_flash"] = "!Item ini tidak punya harga tetap (%s). Isi harga di tabel." % (item["ket"] or "harga manual")
 
 def _sv_add_b(uid):
     ss = st.session_state; f = ss["sv_form"]
     s = next((x for x in f["sites"] if x["uid"] == uid), None)
     desc = str(ss.get("svw_bd_%s" % uid, "")).strip()
     if not s or not desc: ss["sv_flash"] = "!Isi uraian Other Material terlebih dahulu."; return
+    ht = _sv_num(ss.get("svw_bt_%s" % uid, 0))
+    hk = _sv_num(ss.get("svw_bk_%s" % uid, 0))
     hpp = _sv_num(ss.get("svw_bh_%s" % uid, 0))
     s["items"].append({"sec": "B", "jenis": ss.get("svw_bj_%s" % uid, "Material"), "desc": desc, "uom": str(ss.get("svw_bu_%s" % uid, "")).strip(),
-                       "qty": _sv_num(ss.get("svw_bq_%s" % uid, 1)) or 1.0, "harga_tsel": _sv_num(ss.get("svw_bt_%s" % uid, 0)),
-                       "harga_kut": _sv_num(ss.get("svw_bk_%s" % uid, 0)), "hpp": hpp if hpp > 0 else None})
+                       "qty": _sv_num(ss.get("svw_bq_%s" % uid, 1)) or 1.0,
+                       "harga_tsel": ht if ht > 0 else None,
+                       "harga_kut": hk if hk > 0 else None,
+                       "hpp": hpp if hpp > 0 else None})
     f["ver"] += 1
 
 def _sv_del_site(uid):
@@ -4713,7 +5114,12 @@ def _sv_reset_auto(uid):
     f = st.session_state["sv_form"]
     for s in f["sites"]:
         if s["uid"] == uid:
-            for ln in s["items"]: ln["harga_kut"] = None; ln["hpp"] = None
+            for ln in s["items"]:
+                # Jika harga KUT ada, biarkan harga 3E->Tsel & HPP dihitung ulang otomatis dari harga KUT
+                if ln.get("harga_kut") and _sv_num(ln.get("harga_kut")) > 0:
+                    ln["harga_tsel"] = None; ln["hpp"] = None
+                else:
+                    ln["harga_kut"] = None; ln["hpp"] = None
     f["ver"] += 1
 
 def _sv_line_editor(f, s, sec, p):
@@ -4731,17 +5137,29 @@ def _sv_line_editor(f, s, sec, p):
                         column_config={"Jenis": st.column_config.SelectboxColumn("Jenis", options=["Material", "Jasa"], required=True, width="small"),
                                        "Uraian": st.column_config.TextColumn("Uraian", width="large"),
                                        "Qty": st.column_config.NumberColumn("Qty", min_value=0.0, step=1.0, format="%.2f", width="small"),
-                                       "Harga 3E→Tsel": st.column_config.NumberColumn("Harga 3E→Tsel", min_value=0.0, format="%.2f"),
-                                       "Harga KUT→3E": st.column_config.NumberColumn("Harga KUT→3E", min_value=0.0, format="%.2f"),
+                                       "Harga 3E→Tsel": st.column_config.NumberColumn("Tagihan 3E→Tsel (ENOM 2.0)", min_value=0.0, format="%.2f"),
+                                       "Harga KUT→3E": st.column_config.NumberColumn("Tagihan KUT→3E (Final Price)", min_value=0.0, format="%.2f"),
                                        "HPP Lapangan": st.column_config.NumberColumn("HPP Lapangan", min_value=0.0, format="%.2f"),
                                        "Hapus": st.column_config.CheckboxColumn("Hapus", width="small")})
     drop = []
     for k, i in enumerate(idxs):
         er, orig, ln = ed.iloc[k], rows[k], items[i]
         if bool(er["Hapus"]): drop.append(i); continue
-        ln["jenis"] = er["Jenis"]; ln["qty"] = _sv_num(er["Qty"]); ln["harga_tsel"] = _sv_num(er["Harga 3E→Tsel"])
-        if abs(_sv_num(er["Harga KUT→3E"]) - orig["Harga KUT→3E"]) > 0.005: ln["harga_kut"] = _sv_num(er["Harga KUT→3E"])
-        if abs(_sv_num(er["HPP Lapangan"]) - orig["HPP Lapangan"]) > 0.005: ln["hpp"] = _sv_num(er["HPP Lapangan"])
+        ln["jenis"] = er["Jenis"]; ln["qty"] = _sv_num(er["Qty"])
+        changed_ht = abs(_sv_num(er["Harga 3E→Tsel"]) - orig["Harga 3E→Tsel"]) > 0.005
+        changed_hk = abs(_sv_num(er["Harga KUT→3E"]) - orig["Harga KUT→3E"]) > 0.005
+        changed_hp = abs(_sv_num(er["HPP Lapangan"]) - orig["HPP Lapangan"]) > 0.005
+        if changed_ht:
+            v_ht = _sv_num(er["Harga 3E→Tsel"])
+            ln["harga_tsel"] = v_ht if v_ht > 0 else None
+        if changed_hk:
+            v_hk = _sv_num(er["Harga KUT→3E"])
+            ln["harga_kut"] = v_hk if v_hk > 0 else None
+            if not changed_ht and v_hk > 0:
+                ln["harga_tsel"] = None  # hitung ulang 3E->Tsel dari KUT->3E
+        if changed_hp:
+            v_hp = _sv_num(er["HPP Lapangan"])
+            ln["hpp"] = v_hp if v_hp > 0 else None
     if drop: s["items"] = [ln for j, ln in enumerate(items) if j not in drop]; f["ver"] += 1; st.rerun()
 
 def _sv_picker_a(f, s, pl):
@@ -4754,8 +5172,17 @@ def _sv_picker_a(f, s, pl):
     cand = [i for i in pl if (cat == "Semua kategori" or i["cat"] == cat) and all(w in i["desc"].lower() for w in words)]
     shown, labels = cand[:150], {}
     for i in shown:
-        harga = sv_rp(i["price"][f["area"]]) if f["area"] in i["price"] else (i["ket"] or "harga manual")
-        lab = "%s · %s · %s" % (i["desc"][:90], i["uom"] or "-", harga)
+        pt = (i.get("price_tsel") or {}).get(f["area"])
+        pk = (i.get("price_kut") or {}).get(f["area"])
+        if pt and pk:
+            harga = f"3E→Tsel: {sv_rp(pt)} | KUT→3E: {sv_rp(pk)}"
+        elif pk:
+            harga = f"KUT→3E: {sv_rp(pk)} (3E→Tsel Auto)"
+        elif pt:
+            harga = f"3E→Tsel: {sv_rp(pt)} (KUT→3E Auto)"
+        else:
+            harga = i.get("ket") or "harga manual"
+        lab = "%s · %s · %s" % (i["desc"][:75], i["uom"] or "-", harga)
         labels[lab if lab not in labels else lab + " #" + i["uid"]] = i
     ss["svl_%s" % uid] = labels
     st.selectbox("Pilih item — %d ditemukan%s" % (len(cand), " (menampilkan 150 pertama, persempit pencarian)" if len(cand) > 150 else ""),
@@ -4774,28 +5201,40 @@ def _sv_picker_b(s):
         c2.text_input("UoM", key="svw_bu_%s" % uid, placeholder="meter / unit")
         c3.number_input("Qty", min_value=0.0, value=1.0, step=1.0, key="svw_bq_%s" % uid)
         c4, c5, c6 = st.columns(3)
-        c4.number_input("Harga 3E→Tsel", min_value=0.0, value=0.0, step=1000.0, key="svw_bt_%s" % uid)
-        c5.number_input("Harga KUT→3E (0 = otomatis)", min_value=0.0, value=0.0, step=1000.0, key="svw_bk_%s" % uid)
-        c6.number_input("HPP Lapangan (0 = otomatis)", min_value=0.0, value=0.0, step=1000.0, key="svw_bh_%s" % uid)
+        c4.number_input("Tagihan KUT→3E (Rp)", min_value=0.0, value=0.0, step=1000.0, key="svw_bk_%s" % uid)
+        c5.number_input("Tagihan 3E→Tsel (0 = Auto dari KUT ÷ faktor)", min_value=0.0, value=0.0, step=1000.0, key="svw_bt_%s" % uid)
+        c6.number_input("HPP Lapangan (0 = Auto 85% KUT)", min_value=0.0, value=0.0, step=1000.0, key="svw_bh_%s" % uid)
         st.button("➕ Tambah Other Material", key="svw_addb_%s" % uid, on_click=_sv_add_b, args=(uid,), use_container_width=True)
 
 def _sv_step_info(f, pl_path):
-    st.markdown("##### 1️⃣ Informasi RAB")
+    st.markdown("##### 1️⃣ Informasi RAB & Due Time Ticket")
     c1, c2, c3 = st.columns(3)
     nops = SV_NOPS + ([f["nop"]] if f["nop"] not in SV_NOPS else [])
     f["nop"] = c1.selectbox("NOP", nops, index=nops.index(f["nop"]), key="svw_nop")
     f["ticket"] = c2.text_input("No. Ticket SVA", value=f["ticket"], key="svw_ticket", placeholder="SVA-2026-000000006886")
     f["area"] = c3.selectbox("Area harga Shopping List", SV_AREAS, index=SV_AREAS.index(f["area"]) if f["area"] in SV_AREAS else 0, key="svw_area")
-    c4, c5 = st.columns(2)
+    c4, c5, c6, c7 = st.columns([1.4, 1.1, 1.1, 0.9])
     f["kota"] = c4.text_input("Kota (untuk tanda tangan)", value=f["kota"], key="svw_kota")
     f["tanggal"] = c5.date_input("Tanggal RAB", value=_dtm.date.fromisoformat(f["tanggal"][:10]), key="svw_tgl").isoformat()
+    cur_due_str = str(f.get("due_time") or "")
+    try:
+        cur_due_d = _dtm.date.fromisoformat(cur_due_str[:10])
+    except Exception:
+        cur_due_d = _dtm.date.today() + _dtm.timedelta(days=3)
+    cur_due_hm = cur_due_str[11:16] if len(cur_due_str) >= 16 else "17:00"
+    due_d_val = c6.date_input("Due Date Ticket", value=cur_due_d, key="svw_due_d")
+    due_t_val = c7.text_input("Jam Due (HH:MM)", value=cur_due_hm, placeholder="17:00", key="svw_due_t")
+    f["due_time"] = f"{due_d_val.isoformat()} {due_t_val.strip() or '17:00'}"
     if f.get("edit_id"): st.info("✏️ Mode REVISI untuk %s. Setelah diajukan, RAB kembali ke SPV." % f["edit_id"])
-    if not pl_path: st.warning("File Shopping List tidak ditemukan. Letakkan file Excel di folder yang sama dengan App.py.")
-    with st.expander("⚙️ Parameter perhitungan (RAB KUT & HPP)", expanded=False):
+    if pl_path:
+        st.caption(f"📚 Sumber Pricelist Resmi Aktif: `{pl_path}`")
+    else:
+        st.warning("File Shopping List tidak ditemukan. Letakkan file Excel di folder yang sama dengan App.py.")
+    with st.expander("⚙️ Parameter perhitungan (3E→Tsel, KUT→3E & HPP)", expanded=False):
         p = f["params"]
         a, b, c = st.columns(3)
-        p["f_mat"] = a.number_input("Faktor Material (Hrg KUT = Hrg 3E × x)", 0.10, 2.0, float(p["f_mat"]), 0.01, format="%.3f", key="svw_pfm")
-        p["f_jasa"] = b.number_input("Faktor Jasa (Hrg KUT = Hrg 3E × x)", 0.10, 3.0, float(p["f_jasa"]), 0.01, format="%.3f", key="svw_pfj")
+        p["f_mat"] = a.number_input("Faktor Material (KUT = 3E × x | 3E = KUT ÷ x)", 0.10, 2.0, float(p["f_mat"]), 0.01, format="%.3f", key="svw_pfm")
+        p["f_jasa"] = b.number_input("Faktor Jasa (KUT = 3E × x | 3E = KUT ÷ x)", 0.10, 3.0, float(p["f_jasa"]), 0.01, format="%.3f", key="svw_pfj")
         p["hpp_pct"] = c.number_input("HPP Lapangan (% dari Hrg KUT)", 0.0, 200.0, float(p["hpp_pct"]) * 100, 0.5, key="svw_php") / 100.0
         d, e, g = st.columns(3)
         p["fee_3e"] = d.number_input("Fee 3E→Telkomsel (%)", 0.0, 100.0, float(p["fee_3e"]) * 100, 0.5, key="svw_pf3") / 100.0
@@ -4805,7 +5244,7 @@ def _sv_step_info(f, pl_path):
         p["com_rate"] = h.number_input("Cost of Money (% per tahun)", 0.0, 100.0, float(p["com_rate"]) * 100, 0.5, key="svw_pcr") / 100.0
         p["com_bulan"] = i.number_input("Cost of Money: jumlah bulan", 0.0, 36.0, float(p["com_bulan"]), 1.0, key="svw_pcb")
         p["pph"] = j.number_input("PPh (% dari margin)", 0.0, 100.0, float(p["pph"]) * 100, 0.05, format="%.2f", key="svw_ppp") / 100.0
-        st.caption("Rumus: Harga 3E didapat dari Shopping List. Harga KUT dihitung otomatis berdasarkan Faktor Material (0.92) / Jasa (0.85). HPP dihitung dari persentase KUT (85%). Bisa diedit manual per item di tabel.")
+        st.caption("Rumus Resmi: **Tagihan 3E→Telkomsel** diambil dari *Shopping List ENOM 2.0* (atau otomatis `Tagihan KUT ÷ faktor` bila belum ada di ENOM 2.0). **Tagihan KUT→3E** diambil dari *Summary Final Price*. **HPP Lapangan** diambil dari kolom *Mitra* (atau `85% × Tagihan KUT`).")
 
 def _sv_step_sites(f, pl):
     st.markdown("##### 2️⃣ Site, Pekerjaan & Item")
@@ -4835,7 +5274,7 @@ def _sv_rab_problems(rab, calc, f, n_files):
     if not rab["sites"] or any(not (s["site_id"] and s["site_name"]) for s in rab["sites"]): errs.append("Setiap site wajib punya Site ID dan Nama Site.")
     if any(not s["pekerjaan"].strip() for s in rab["sites"]): errs.append("Isi kolom Pekerjaan pada setiap site.")
     if any(not s["items"] for s in rab["sites"]): errs.append("Setiap site harus memiliki minimal 1 item.")
-    if any(_sv_num(ln.get("qty")) <= 0 or _sv_num(ln.get("harga_tsel")) <= 0 for s in rab["sites"] for ln in s["items"]): errs.append("Qty dan Harga Tsel semua item harus lebih dari 0.")
+    if any(_sv_num(ln.get("qty")) <= 0 or (_sv_num(ln.get("harga_tsel")) <= 0 and _sv_num(ln.get("harga_kut")) <= 0) for s in rab["sites"] for ln in s["items"]): errs.append("Qty dan Harga (3E→Tsel atau KUT→3E) semua item harus lebih dari 0.")
     if calc["other_rev"] > 0 and (n_files + len(f.get("old_urls") or [])) == 0: errs.append("Ada Other Material: lampirkan evidence referensi harga (minimal 1 gambar).")
     return errs
 
@@ -4893,7 +5332,7 @@ def _sv_submit(store, user, f, rab, calc):
                 rab_id = f["edit_id"]
                 cur = next((r for r in store.list_rabs() if r.get("rab_id") == rab_id), {})
                 rec = sv_rab_to_record(rab, calc, user, rab_id, all_urls)
-                upd = {k: rec[k] for k in ("ticket_no", "nop", "area", "kota", "tot_tsel", "tot_rev", "tot_hpp", "margin", "gpm", "net", "payload", "evidence_rab")}
+                upd = {k: rec[k] for k in ("ticket_no", "nop", "area", "kota", "due_time", "tot_tsel", "tot_rev", "tot_hpp", "margin", "gpm", "net", "payload", "evidence_rab")}
                 upd.update(status=S_RAB_SPV, revisi=int(_sv_num(cur.get("revisi"))) + 1, updated_at=sv_now(),
                            spv_oleh="", spv_nama="", spv_jabatan="", spv_at="", spv_catatan="", mgr_oleh="", mgr_nama="", mgr_jabatan="", mgr_at="", mgr_catatan="",
                            log=_sv_json(sv_log_add(cur, user, "revisi_diajukan", f["catatan"])))
@@ -4969,8 +5408,17 @@ def _sv_summary(rec):
     d3.metric("Margin bersih", sv_rp(rec.get("net")))
 
 def _sv_rec_header(rec):
-    st.markdown("**%s** · Tiket `%s` · NOP %s · diajukan %s oleh **%s**<br>%s" % (_esc(rec.get("rab_id")), _esc(rec.get("ticket_no")), _esc(rec.get("nop")),
-                _esc(str(rec.get("tgl_pengajuan"))[:16]), _esc(rec.get("nama_pembuat")), _sv_badge(rec.get("status"))), unsafe_allow_html=True)
+    m = _sv_extract_meta(rec)
+    st.markdown(
+        "**%s** · Tiket `%s` · Site: **%s** · NOP %s · Due: **%s** (%s)<br>"
+        "🔧 <b>Pekerjaan:</b> %s<br>"
+        "<span style='font-size:.82rem;opacity:.8;'>Diajukan %s oleh <b>%s</b></span> &nbsp; %s" % (
+            _esc(rec.get("rab_id")), _esc(rec.get("ticket_no")), _esc(m["site_ids"]), _esc(rec.get("nop")),
+            _esc(m["due_time"]), _esc(m["sla_label"]), _esc(m["pekerjaan"]),
+            _esc(str(rec.get("tgl_pengajuan"))[:16]), _esc(rec.get("nama_pembuat")), _sv_badge(rec.get("status"))
+        ),
+        unsafe_allow_html=True
+    )
 
 def _sv_xlsx_button(rec, key):
     ss = st.session_state; k = "svx_%s" % key
@@ -5003,34 +5451,93 @@ def sv_page_dashboard(user, recs):
     n = len(recs); cnt = {s: sum(1 for r in recs if r.get("status") == s) for s in SV_PIPELINE + [S_RAB_TOLAK, S_KRJ_TOLAK]}
     wait = cnt[S_RAB_SPV] + cnt[S_RAB_MGR] + cnt[S_KRJ_SPV] + cnt[S_KRJ_MGR]
     run = cnt[S_RAB_OK] + cnt[S_SVA]; tolak = cnt[S_RAB_TOLAK] + cnt[S_KRJ_TOLAK]
-    ux_hero(SV_ROLES.get(user["role"], ""), "Portal SiSAVA", "Sistem Service Variable Activity — RAB, Approval, Nilai SVA, dan Bukti Pekerjaan.",
-            stats=[(n, "Total RAB"), (wait, "Menunggu approval"), (run, "Berjalan"), (cnt[S_DONE], "SAH")],
+    metas = [_sv_extract_meta(r) for r in recs]
+    cnt_od = sum(1 for m in metas if m["sla_code"] == "OVERDUE")
+    cnt_urg = sum(1 for m in metas if m["sla_code"] == "URGENT")
+
+    ux_hero(SV_ROLES.get(user["role"], ""), "Portal SiSAVA — Command Dashboard", "Sistem Service Variable Activity: RAB (ENOM 2.0 3E→Tsel & Summary Final KUT→3E), SLA Due Time Ticket, Approval & Bukti Pekerjaan.",
+            stats=[(n, "Total RAB"), (wait, "Menunggu Approval"), (run, "Berjalan"), (cnt[S_DONE], "SAH / Selesai"), (cnt_od + cnt_urg, "⚠️ Overdue / Urgent")],
             split=[("Menunggu approval", wait, "#FBBF24"), ("Berjalan", run, "#5B9BFF"), ("SAH", cnt[S_DONE], "#34D399"), ("Ditolak", tolak, "#FB7185")])
     aksi = {"STAFF": cnt[S_RAB_OK] + cnt[S_SVA] + tolak, "ENGINEERING": cnt[S_RAB_OK] + cnt[S_SVA] + tolak, "SPV": cnt[S_RAB_SPV] + cnt[S_KRJ_SPV], "MANAGER": cnt[S_RAB_SPV] + cnt[S_RAB_MGR] + cnt[S_KRJ_SPV] + cnt[S_KRJ_MGR]}[user["role"]]
     appr = [r for r in recs if r.get("status") not in (S_RAB_SPV, S_RAB_MGR, S_RAB_TOLAK)]
+    tsel_tot = sum(_sv_num(r.get("tot_tsel")) for r in appr)
     rev, mar = sum(_sv_num(r.get("tot_rev")) for r in appr), sum(_sv_num(r.get("margin")) for r in appr)
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Perlu tindakan Anda", aksi); c2.metric("Revenue (RAB disetujui)", sv_rp(rev))
-    c3.metric("Margin (RAB disetujui)", sv_rp(mar)); c4.metric("GPM", "%.1f%%" % ((mar / rev * 100) if rev else 0))
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Perlu Tindakan Anda", f"{aksi} Dok")
+    c2.metric("Tagihan 3E→Tsel", sv_rp(tsel_tot))
+    c3.metric("Tagihan KUT→3E", sv_rp(rev))
+    c4.metric("Margin Kotor", sv_rp(mar), delta="GPM %.1f%%" % ((mar / rev * 100) if rev else 0))
+    c5.metric("⏰ Due Time Alert", f"{cnt_od} Overdue", delta=f"{cnt_urg} Urgent (<24j)" if cnt_urg else "Terkendali")
+
     if n:
-        st.markdown("##### Posisi dokumen per tahap")
+        st.markdown("##### 📊 Posisi Dokumen per Tahap")
         ui_bar_chart(pd.DataFrame({"Jumlah RAB": [cnt[s] for s in SV_PIPELINE]}, index=SV_PIPELINE), color="#2563EB", horizontal=True)
-        st.markdown("##### Terbaru")
-        last = sorted(recs, key=lambda r: str(r.get("tgl_pengajuan")), reverse=True)[:8]
-        st.dataframe(pd.DataFrame([{"No. RAB": r.get("rab_id"), "Tiket": r.get("ticket_no"), "NOP": r.get("nop"), "Status": r.get("status"), "Revenue": sv_rp(r.get("tot_rev")),
-                                    "Margin": sv_rp(r.get("margin"))} for r in last]), use_container_width=True, hide_index=True)
+
+        st.markdown("##### 📋 Monitoring Ticket SiSAVA (Site ID, Nama Pekerjaan & Due Time Ticket)")
+        df_c1, df_c2, df_c3 = st.columns([1.2, 1.4, 2.0])
+        flt_d_nop = df_c1.selectbox("Filter NOP:", ["Semua NOP"] + SV_NOPS, key="svw_dash_nop")
+        flt_d_sla = df_c2.selectbox("Filter SLA / Status:", ["Semua Dokumen", "🔴 Overdue / Urgent Saja", "⏳ Belum Selesai (Aktif)", "✅ Sudah SAH"], key="svw_dash_sla")
+        flt_d_q = df_c3.text_input("🔍 Cari Site ID / Tiket / Nama Pekerjaan:", key="svw_dash_q")
+
+        paired = list(zip(recs, metas))
+        paired.sort(key=lambda x: (0 if x[1]["sla_code"] == "OVERDUE" else (1 if x[1]["sla_code"] == "URGENT" else 2), str(x[0].get("tgl_pengajuan"))), reverse=False)
+        # Keep newest first within same SLA tier
+        paired = sorted(paired, key=lambda x: str(x[0].get("tgl_pengajuan")), reverse=True)
+        paired = sorted(paired, key=lambda x: 0 if x[1]["sla_code"] == "OVERDUE" else (1 if x[1]["sla_code"] == "URGENT" else (2 if x[1]["sla_code"] == "SOON" else 3)))
+
+        dash_rows = []
+        for r, m in paired:
+            if flt_d_nop != "Semua NOP" and str(r.get("nop", "")).upper() != flt_d_nop.upper():
+                continue
+            if flt_d_sla == "🔴 Overdue / Urgent Saja" and m["sla_code"] not in ("OVERDUE", "URGENT"):
+                continue
+            elif flt_d_sla == "⏳ Belum Selesai (Aktif)" and r.get("status") == S_DONE:
+                continue
+            elif flt_d_sla == "✅ Sudah SAH" and r.get("status") != S_DONE:
+                continue
+            if flt_d_q.strip():
+                ql = flt_d_q.strip().lower()
+                hay = f"{r.get('rab_id')} {r.get('ticket_no')} {m['site_ids']} {m['pekerjaan']} {r.get('nama_pembuat')}".lower()
+                if ql not in hay:
+                    continue
+            dash_rows.append({
+                "No. RAB": r.get("rab_id"),
+                "Tiket": r.get("ticket_no"),
+                "Site ID": m["site_ids"],
+                "Nama Pekerjaan": m["pekerjaan"],
+                "Due Time Ticket": m["due_time"],
+                "SLA": m["sla_label"],
+                "NOP": r.get("nop"),
+                "Status": r.get("status"),
+                "3E → Tsel": sv_rp(r.get("tot_tsel")),
+                "KUT → 3E": sv_rp(r.get("tot_rev")),
+                "Margin": sv_rp(r.get("margin"))
+            })
+        if dash_rows:
+            st.dataframe(pd.DataFrame(dash_rows), use_container_width=True, hide_index=True, height=min(max((len(dash_rows) + 1) * 38 + 20, 180), 680))
+        else:
+            st.info("Tidak ada dokumen yang cocok dengan filter dashboard saat ini.")
     else: st.info("Belum ada RAB. Mulai dari menu ➕ Pengajuan RAB.")
 
 def sv_page_list(user, recs):
     if not recs: st.info("Belum ada RAB."); return
     c1, c2 = st.columns([2, 1])
-    q = c1.text_input("Cari (No. RAB / tiket / site / pembuat)", key="svw_lq")
+    q = c1.text_input("Cari (No. RAB / tiket / site / nama pekerjaan / pembuat)", key="svw_lq")
     stt = c2.multiselect("Status", SV_PIPELINE + [S_RAB_TOLAK, S_KRJ_TOLAK], key="svw_ls")
     rows = [r for r in recs if (not stt or r.get("status") in stt) and (not q or q.lower() in (str(r.get("rab_id")) + str(r.get("ticket_no")) + str(r.get("payload"))[:3000] + str(r.get("nama_pembuat"))).lower())]
     rows = sorted(rows, key=lambda r: str(r.get("tgl_pengajuan")), reverse=True)
-    st.dataframe(pd.DataFrame([{"No. RAB": r.get("rab_id"), "Tiket": r.get("ticket_no"), "NOP": r.get("nop"), "Pembuat": r.get("nama_pembuat"), "Status": r.get("status"),
-                                "Revenue": sv_rp(r.get("tot_rev")), "Margin": sv_rp(r.get("margin")), "GPM": "%.1f%%" % (_sv_num(r.get("gpm")) * 100)} for r in rows]),
-                 use_container_width=True, hide_index=True)
+    tbl_rows = []
+    for r in rows:
+        m = _sv_extract_meta(r)
+        tbl_rows.append({
+            "No. RAB": r.get("rab_id"), "Tiket": r.get("ticket_no"),
+            "Site ID": m["site_ids"], "Nama Pekerjaan": m["pekerjaan"],
+            "Due Time Ticket": m["due_time"], "SLA": m["sla_label"],
+            "NOP": r.get("nop"), "Pembuat": r.get("nama_pembuat"), "Status": r.get("status"),
+            "3E → Tsel": sv_rp(r.get("tot_tsel")), "KUT → 3E": sv_rp(r.get("tot_rev")),
+            "Margin": sv_rp(r.get("margin")), "GPM": "%.1f%%" % (_sv_num(r.get("gpm")) * 100)
+        })
+    st.dataframe(pd.DataFrame(tbl_rows), use_container_width=True, hide_index=True)
     if not rows: return
     ids = [r["rab_id"] for r in rows]
     pick = st.selectbox("Buka detail RAB", ids, key="svw_lpick")
@@ -5158,12 +5665,22 @@ def sv_page_kelola(store, user):
         pl, path = sv_pricelist()
         if not pl: st.warning("File Shopping List belum ditemukan di folder aplikasi."); 
         else:
-            st.success("Terbaca %d item dari `%s` (%d berharga tetap)." % (len(pl), os.path.basename(path), sum(1 for i in pl if i["price"])))
+            cnt_tsel_pl = sum(1 for i in pl if (i.get("price_tsel") or {}).get("KALIMANTAN"))
+            cnt_kut_pl = sum(1 for i in pl if (i.get("price_kut") or {}).get("KALIMANTAN"))
+            st.success(f"Terbaca **{len(pl)} item** | Sumber: `{path}` (ENOM 2.0 3E→Tsel: {cnt_tsel_pl} item · Summary Final KUT→3E: {cnt_kut_pl} item).")
             q = st.text_input("Cari uraian", key="svw_plq")
-            rows = [{"Kategori": i["cat"], "Uraian": i["desc"], "UoM": i["uom"], "Jenis": i["jenis"], "Kalimantan": i["price"].get("KALIMANTAN"), "Sulawesi": i["price"].get("SULAWESI"),
-                     "PUMA": i["price"].get("PUMA"), "Keterangan": i["ket"]} for i in pl if not q or q.lower() in i["desc"].lower()][:400]
+            rows = [{
+                "Kategori": i["cat"], "Uraian": i["desc"], "UoM": i["uom"], "Jenis": i["jenis"],
+                "3E→Tsel (ENOM 2.0)": (i.get("price_tsel") or {}).get("KALIMANTAN"),
+                "KUT→3E (Summary Final)": (i.get("price_kut") or {}).get("KALIMANTAN"),
+                "HPP Mitra": i.get("price_hpp"),
+                "Sulawesi (KUT)": (i.get("price_kut") or {}).get("SULAWESI"),
+                "PUMA (KUT)": (i.get("price_kut") or {}).get("PUMA"),
+                "Sumber": i.get("source", "-"),
+                "Keterangan": i["ket"]
+            } for i in pl if not q or q.lower() in i["desc"].lower()][:400]
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-            st.caption("Untuk memperbarui harga, ganti file Excel di folder aplikasi lalu deploy ulang (cache otomatis membaca file baru).")
+            st.caption("Shopping List ENOM 2.0 = Tagihan 3E ke Telkomsel · Summary Final Price = Tagihan KUT ke 3E & HPP Mitra.")
     with t3:
         recs = store.list_rabs()
         st.caption("%d RAB tercatat." % len(recs))
@@ -5193,9 +5710,9 @@ def sv_build_template_input_all_xlsx():
     brd = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     headers = [
-        "No. Ticket", "NOP", "Area", "Kota", "Tanggal Pengajuan",
+        "No. Ticket", "NOP", "Area", "Kota", "Tanggal Pengajuan", "Due Time Ticket",
         "Site ID", "Site Name", "Pekerjaan", "Jenis (Material/Jasa)",
-        "Qty", "UoM", "Harga 3E (Tsel)", "Harga KUT (Opsional)",
+        "Qty", "UoM", "Harga 3E (Tsel)", "Harga KUT (3E)",
         "HPP Lapangan (Opsional)", "Biaya Lain (Opsional)",
         "Status SiSAVA", "Nilai SVA (Opsional)", "Keperluan Dana (Opsional)",
         "Urgensi", "Rencana Tgl Kerja", "Catatan"
@@ -5210,18 +5727,19 @@ def sv_build_template_input_all_xlsx():
     ws.freeze_panes = "C2"
 
     today_iso = _dtm.date.today().isoformat()
+    due_ex = (_dtm.date.today() + _dtm.timedelta(days=3)).isoformat() + " 17:00"
     sample_rows = [
         [
-            "SVA-2026-000101", "PALANGKA RAYA", "KALIMANTAN", "Palangka Raya", today_iso,
+            "SVA-2026-000101", "PALANGKA RAYA", "KALIMANTAN", "Palangka Raya", today_iso, due_ex,
             "PLK025", "PALANGKA_KOTA", "Penggantian Kabel Power NYY 4x16 + Instalasi", "Material",
-            1, "lot", 15000000, "", "", 0,
-            S_RAB_SPV, "", "", "Urgent", today_iso, "Contoh 1: Harga KUT & HPP kosong -> dihitung otomatis (92% & 85%)"
+            1, "lot", "", 13800000, "", 0,
+            S_RAB_SPV, "", "", "Urgent", today_iso, "Contoh 1: Isi Harga KUT (Summary Final) -> Harga 3E->Tsel otomatis = KUT / 0.92"
         ],
         [
-            "SVA-2026-000102", "PANGKALAN BUN", "KALIMANTAN", "Pangkalan Bun", today_iso,
+            "SVA-2026-000102", "PANGKALAN BUN", "KALIMANTAN", "Pangkalan Bun", today_iso, due_ex,
             "PBU067", "MELATA", "Jasa Troubleshoot & Replace Modul Rectifier", "Jasa",
             1, "ls", 8500000, 7225000, 5800000, 250000,
-            S_SVA, 8500000, 5800000, "Emergency", today_iso, "Contoh 2: Nilai KUT, HPP & SVA diisi manual"
+            S_SVA, 8500000, 5800000, "Emergency", today_iso, "Contoh 2: Harga ENOM 2.0 (3E->Tsel) & Summary Final (KUT->3E) keduanya diisi"
         ]
     ]
     for ri, row_vals in enumerate(sample_rows, 2):
@@ -5409,7 +5927,8 @@ def sv_parse_bulk_table_to_entries(df_in, default_nop="PALANGKA RAYA", default_a
     c_nop = _pick_col(["nop"])
     c_area = _pick_col(["area"])
     c_kota = _pick_col(["kota", "city"])
-    c_tgl = _pick_col(["tanggal pengajuan", "tgl pengajuan", "tgl_pengajuan", "tanggal", "tgl"])
+    c_tgl = _pick_col(["tanggal pengajuan", "tgl pengajuan", "tgl_pengajuan", "tanggal", "tgl"], exclude=("due", "rencana"))
+    c_due = _pick_col(["due time", "due_time", "due date", "due_date", "deadline"])
     c_sid = _pick_col(["site id", "site_id", "siteid"])
     c_sname = _pick_col(["site name", "site_name", "nama site"])
     c_pek = _pick_col(["pekerjaan", "uraian", "activity", "deskripsi", "keperluan", "item"])
@@ -5468,20 +5987,19 @@ def sv_parse_bulk_table_to_entries(df_in, default_nop="PALANGKA RAYA", default_a
         if not ticket and not sid and not pek and ht is None and hk is None:
             continue
 
-        # Jika Harga 3E kosong tapi Revenue KUT ada, back-calculate Harga 3E
-        if (ht is None or ht <= 0) and (hk is not None and hk > 0):
-            ht = round(hk / SV_PARAMS_DEFAULT["f_mat"], 2)
-        if ht is None:
-            ht = 0.0
-
         qty = _sv_parse_num_flex(row.get(c_qty)) if c_qty else None
         qty = qty if (qty is not None and qty > 0) else 1.0
         jns_raw = _s(row, c_jns)
         jenis = "Jasa" if "jasa" in jns_raw.lower() else ("Material" if "mat" in jns_raw.lower() else sv_guess_jenis(pek))
+        fac_b = SV_PARAMS_DEFAULT["f_mat"] if jenis == "Material" else SV_PARAMS_DEFAULT["f_jasa"]
 
-        # Jika Excel berupa rekap total (qty=1) dan hk/hp diisi sebagai angka total, unit = nilai langsung
+        # Jika Harga 3E->Tsel kosong tapi Tagihan KUT->3E ada, hitung NAIK: Harga 3E = Harga KUT / faktor
+        ht_unit = (ht / qty) if (ht is not None and ht > 0) else None
         hk_unit = (hk / qty) if (hk is not None and hk > 0) else None
         hp_unit = (hp / qty) if (hp is not None and hp > 0) else None
+        if ht_unit is None and hk_unit is not None:
+            ht_unit = round(hk_unit / fac_b, 2)
+        ht = float(ht_unit or 0.0)
 
         bl = _sv_parse_num_flex(row.get(c_bl)) if c_bl else 0.0
         bl = bl if (bl is not None and bl > 0) else 0.0
@@ -5510,6 +6028,7 @@ def sv_parse_bulk_table_to_entries(df_in, default_nop="PALANGKA RAYA", default_a
             "area": _s(row, c_area, default_area).upper(),
             "kota": _s(row, c_kota, default_kota),
             "tanggal": tgl_iso,
+            "due_time": _s(row, c_due),
             "site_id": sid or f"SITE-{idx_r+1:03d}",
             "site_name": sname or sid or f"SITE-{idx_r+1:03d}",
             "pekerjaan": pek or "Pekerjaan Service Variable Activity",
@@ -5572,6 +6091,7 @@ def sv_parse_bulk_table_to_entries(df_in, default_nop="PALANGKA RAYA", default_a
                 "area": first["area"],
                 "kota": first["kota"],
                 "tanggal": first["tanggal"],
+                "due_time": first.get("due_time", ""),
                 "params": params,
                 "sites": [sites_map[sk] for sk in site_order]
             }
@@ -5594,6 +6114,7 @@ def sv_parse_bulk_table_to_entries(df_in, default_nop="PALANGKA RAYA", default_a
                 "area": pr["area"],
                 "kota": pr["kota"],
                 "tanggal": pr["tanggal"],
+                "due_time": pr.get("due_time", ""),
                 "params": params,
                 "sites": [{
                     "site_id": pr["site_id"],
@@ -5663,6 +6184,7 @@ def sv_commit_entries_to_store(store, user, entries, dup_mode="skip", source_lab
                 "nop": rab.get("nop", ""),
                 "area": rab.get("area", ""),
                 "kota": rab.get("kota", ""),
+                "due_time": rab.get("due_time", ""),
                 "status": status_final,
                 "tot_tsel": round(calc["tot_tsel"], 2),
                 "tot_rev": round(calc["tot_rev"], 2),
@@ -5926,32 +6448,41 @@ def sv_page_import_all(store, user):
         if not recs_all_db:
             st.info("Belum ada data RAB di Spreadsheet `SISAVA_RAB`.")
         else:
-            rows_db_v = [{
-                "rab_id": r.get("rab_id", ""),
-                "ticket_no": r.get("ticket_no", ""),
-                "nop": r.get("nop", ""),
-                "tgl_pengajuan": str(r.get("tgl_pengajuan", ""))[:16],
-                "nama_pembuat": r.get("nama_pembuat", ""),
-                "status": r.get("status", S_RAB_SPV),
-                "tot_tsel": _sv_num(r.get("tot_tsel")),
-                "tot_rev": _sv_num(r.get("tot_rev")),
-                "tot_hpp": _sv_num(r.get("tot_hpp")),
-                "margin": _sv_num(r.get("margin"))
-            } for r in recs_all_db]
+            rows_db_v = []
+            for r in recs_all_db:
+                m_db = _sv_extract_meta(r)
+                rows_db_v.append({
+                    "rab_id": r.get("rab_id", ""),
+                    "ticket_no": r.get("ticket_no", ""),
+                    "site_id": m_db["site_ids"],
+                    "pekerjaan": m_db["pekerjaan"],
+                    "due_time": "" if m_db["due_time"] == "-" else m_db["due_time"],
+                    "nop": r.get("nop", ""),
+                    "tgl_pengajuan": str(r.get("tgl_pengajuan", ""))[:16],
+                    "nama_pembuat": r.get("nama_pembuat", ""),
+                    "status": r.get("status", S_RAB_SPV),
+                    "tot_tsel": _sv_num(r.get("tot_tsel")),
+                    "tot_rev": _sv_num(r.get("tot_rev")),
+                    "tot_hpp": _sv_num(r.get("tot_hpp")),
+                    "margin": _sv_num(r.get("margin"))
+                })
             df_db_ed = pd.DataFrame(rows_db_v)
 
             ed_db = st.data_editor(
                 df_db_ed,
                 use_container_width=True,
                 hide_index=True,
-                disabled=["rab_id", "tgl_pengajuan"],
+                disabled=["rab_id", "site_id", "pekerjaan", "tgl_pengajuan"],
                 column_config={
                     "rab_id": st.column_config.TextColumn("No. RAB"),
                     "ticket_no": st.column_config.TextColumn("No. Ticket"),
+                    "site_id": st.column_config.TextColumn("Site ID"),
+                    "pekerjaan": st.column_config.TextColumn("Nama Pekerjaan"),
+                    "due_time": st.column_config.TextColumn("Due Time Ticket"),
                     "nop": st.column_config.SelectboxColumn("NOP", options=SV_NOPS),
                     "status": st.column_config.SelectboxColumn("Status SiSAVA", options=SV_ALL_STATUSES),
-                    "tot_tsel": st.column_config.NumberColumn("Total Tsel (Rp)", format="%.0f"),
-                    "tot_rev": st.column_config.NumberColumn("Revenue KUT (Rp)", format="%.0f"),
+                    "tot_tsel": st.column_config.NumberColumn("3E→Tsel (Rp)", format="%.0f"),
+                    "tot_rev": st.column_config.NumberColumn("KUT→3E (Rp)", format="%.0f"),
                     "tot_hpp": st.column_config.NumberColumn("HPP (Rp)", format="%.0f"),
                     "margin": st.column_config.NumberColumn("Margin (Rp)", format="%.0f")
                 },
@@ -5969,7 +6500,7 @@ def sv_page_import_all(store, user):
                             orig_r = df_db_ed.iloc[i_row]
                             new_r = ed_db.iloc[i_row]
                             diff_fields = {}
-                            for col_chk in ("ticket_no", "nop", "nama_pembuat", "status", "tot_tsel", "tot_rev", "tot_hpp", "margin"):
+                            for col_chk in ("ticket_no", "due_time", "nop", "nama_pembuat", "status", "tot_tsel", "tot_rev", "tot_hpp", "margin"):
                                 if str(orig_r[col_chk]) != str(new_r[col_chk]):
                                     diff_fields[col_chk] = new_r[col_chk]
                             if diff_fields:
@@ -8468,7 +8999,7 @@ elif menu == "📋 To Do List RTS":
     ux_hero(
         "RTS DAILY COMMAND BOARD · NOP PALANGKARAYA",
         "To Do List & Kontrol Harian Tim RTS",
-        "Auto-Save Bulk tanpa klik Save · Auto-Closing sinkron SIDATA (Non-PM) · Khusus PM bebas update manual RTS · Carry-Over otomatis lintas hari."
+        "Auto-Save Bulk tanpa klik Save · Auto-Closing SIDATA (Non-PM) · PM Manual RTS · Mode Standby = Waiting Site Tshoot/Backup (tanpa SIDATA)."
     )
 
     # Auto-unlock jika login sebagai Admin Utama
@@ -8627,15 +9158,17 @@ elif menu == "📋 To Do List RTS":
             cnt_plan_today = int((df_ev_rts["Start Date"] == tgl_kontrol.strftime("%Y-%m-%d")).sum())
             cnt_carry = int(df_ev_rts["Is_Carry_Over"].sum())
             cnt_auto_cl = int(df_board_today["Status_Sync_SIDATA"].str.contains("Auto-Closed").sum())
+            cnt_stby_today = int((df_board_today["Is_Standby"] == True).sum()) if "Is_Standby" in df_board_today.columns else 0
             cnt_done_all = int((df_board_today["Status Task"] == "Done").sum())
-            cnt_open_all = len(df_board_today) - cnt_done_all
+            cnt_open_all = len(df_board_today) - cnt_done_all - int(((df_board_today["Is_Standby"] == True) & (df_board_today["Status Task"] != "Done")).sum()) if "Is_Standby" in df_board_today.columns else (len(df_board_today) - cnt_done_all)
 
-            k1, k2, k3, k4, k5 = st.columns(5)
+            k1, k2, k3, k4, k5, k6 = st.columns(6)
             k1.metric("📌 Plan Hari Ini", f"{cnt_plan_today} Task")
             k2.metric("🔁 Carry-Over Pending", f"{cnt_carry} Task", delta="Muncul Lintas Hari" if cnt_carry else "Nihil")
-            k3.metric("✅ Auto-Closed SIDATA", f"{cnt_auto_cl} Task")
-            k4.metric("✅ Total Done", f"{cnt_done_all} / {len(df_board_today)}")
-            k5.metric("🔴 Masih Open / Pending", f"{cnt_open_all} Task")
+            k3.metric("📡 Standby Tshoot/Bkp", f"{cnt_stby_today} Tim")
+            k4.metric("✅ Auto-Closed SIDATA", f"{cnt_auto_cl} Task")
+            k5.metric("✅ Total Done", f"{cnt_done_all} / {len(df_board_today)}")
+            k6.metric("🔴 Open / Pending", f"{cnt_open_all} Task")
 
             # Filter tampilan sesuai pilihan mode_view_td
             if mode_view_td == "🔥 Hari Ini + Carry-Over Pending":
@@ -8684,13 +9217,14 @@ elif menu == "📋 To Do List RTS":
             if not df_show.empty:
                 ca_b1, ca_b2 = st.columns(2)
                 with ca_b1:
-                    with st.expander("🛠️ Update Status Manual Cepat (Khusus PM / Kontrol RTS)", expanded=bool(df_show["Is_PM"].any() if "Is_PM" in df_show.columns else False)):
-                        st.caption("💡 Khusus pekerjaan **PM**, tim **tidak wajib upload SIDATA** — RTS dapat langsung update status (`Done` / `Pending` / `On Progress`) di sini.")
+                    _has_manual_mode = bool((df_show["Is_PM"].any() if "Is_PM" in df_show.columns else False) or (df_show["Is_Standby"].any() if "Is_Standby" in df_show.columns else False))
+                    with st.expander("🛠️ Update Status Manual Cepat (PM / Standby / Kontrol RTS)", expanded=_has_manual_mode):
+                        st.caption("💡 Khusus **PM** & **Standby**, tim **tidak wajib isi SIDATA** — Standby otomatis berstatus **`Waiting Site Tshoot/Backup`** dan RTS bisa update status langsung di sini.")
                         upd_lbl_to_tid = {}
                         upd_opts = []
                         for i_u, r_u in df_show.iterrows():
-                            pm_tag = " [🛠️ PM]" if r_u.get("Is_PM") else ""
-                            lb_u = f"#{i_u+1} · {r_u['Site ID']} · {r_u['FME Name']} · {r_u['Category Task']} ({r_u['Status Task']}){pm_tag}"
+                            mode_tag = " [📡 Standby]" if r_u.get("Is_Standby") else (" [🛠️ PM]" if r_u.get("Is_PM") else "")
+                            lb_u = f"#{i_u+1} · {r_u['Site ID']} · {r_u['FME Name']} · {r_u['Category Task']} ({r_u['Status Task']}){mode_tag}"
                             if lb_u in upd_lbl_to_tid:
                                 lb_u = f"{lb_u} (baris {i_u+1})"
                             upd_lbl_to_tid[lb_u] = str(r_u["Task_ID"])
@@ -8698,9 +9232,10 @@ elif menu == "📋 To Do List RTS":
                         pick_u_lbl = st.selectbox("Pilih Pekerjaan:", upd_opts, key="rts_board_qupd_pick")
                         pick_u_tid = upd_lbl_to_tid[pick_u_lbl]
                         r_u_cur = df_todo_cloud[df_todo_cloud["Task_ID"].astype(str) == pick_u_tid].iloc[0]
-                        cu1, cu2 = st.columns([1.2, 1.8])
+                        cu1, cu2 = st.columns([1.3, 1.7])
                         cur_st_u = _clean_cell_str(r_u_cur.get("Status Task")) or "Waiting Update"
-                        new_st_u = cu1.selectbox("Status Baru:", TODO_STATUS_OPTS, index=TODO_STATUS_OPTS.index("Done") if cur_st_u != "Done" else TODO_STATUS_OPTS.index("Done"), key=f"rts_bqu_st_{pick_u_tid}")
+                        def_idx_u = TODO_STATUS_OPTS.index("Done") if cur_st_u != "Done" else TODO_STATUS_OPTS.index("Done")
+                        new_st_u = cu1.selectbox("Status Baru:", TODO_STATUS_OPTS, index=def_idx_u, key=f"rts_bqu_st_{pick_u_tid}")
                         new_rm_u = cu2.text_input("Remark Update:", value=_clean_cell_str(r_u_cur.get("Remark Kerjaan")), key=f"rts_bqu_rm_{pick_u_tid}")
                         if st.button("💾 UPDATE STATUS MANUAL SEKARANG", type="primary", use_container_width=True, key=f"btn_rts_bqu_go_{pick_u_tid}"):
                             rec_qu = {c: _clean_cell_str(r_u_cur.get(c)) for c in COLS_TODO_RTS}
@@ -8743,9 +9278,13 @@ elif menu == "📋 To Do List RTS":
             if not df_open_cards.empty:
                 st.markdown(f"#### 🚨 Kontrol & Follow Up Tim Lapangan — Belum Closed ({len(df_open_cards)} Task)")
                 for _, ro in df_open_cards.head(20).iterrows():
+                    is_stby_ro = bool(ro.get("Is_Standby", False))
                     is_pm_ro = bool(ro.get("Is_PM", False))
-                    bdr_c = "#0284C7" if is_pm_ro else ("#EF4444" if ro["Is_Carry_Over"] else "#F59E0B")
-                    if is_pm_ro:
+                    bdr_c = "#7C3AED" if is_stby_ro else ("#0284C7" if is_pm_ro else ("#EF4444" if ro["Is_Carry_Over"] else "#F59E0B"))
+                    if is_stby_ro:
+                        wa_closing_note = "Tim dalam mode *Standby — Waiting Site Tshoot/Backup* (tidak perlu isi SIDATA). Mohon tetap standby on-call dan siap bergerak apabila ada instruksi troubleshoot / backup site. Terima kasih!"
+                        wa_st_note = f"{ro['Status Task']} (Standby — Tidak perlu isi SIDATA)"
+                    elif is_pm_ro:
                         wa_closing_note = "Mohon segera diselesaikan pekerjaan PM ini dan laporkan progres ke RTS agar status di To Do List dapat di-update manual. Terima kasih!"
                         wa_st_note = f"{ro['Status Task']} (PM — Update Manual RTS)"
                     else:
@@ -8789,7 +9328,7 @@ elif menu == "📋 To Do List RTS":
         # --- TAB BULK AUTO-SAVE ---
         with t_in_bulk:
             st.markdown("#### ⚡ Input Bulk Plan Harian RTS — Auto-Save Langsung ke Cloud")
-            st.info("💡 **Tanpa perlu klik tombol Save!** Begitu `Site ID` dan `FME Name` terisi pada sebuah baris, baris tersebut **otomatis tersimpan ke Google Sheets** (jika ada perubahan sel, otomatis ter-update; jika baris dihapus, otomatis terhapus). Aman meski sinyal naik-turun.")
+            st.info("💡 **Tanpa perlu klik tombol Save!** Isi `Site ID` + `FME Name` (khusus **`Standby On Call`** cukup isi `FME Name` saja — `Site ID` otomatis terisi `STANDBY (Waiting Site)` dan status otomatis **`Waiting Site Tshoot/Backup`** tanpa perlu isi SIDATA).")
 
             cb1, cb2, cb3 = st.columns([1.3, 1.5, 1.4])
             bt_tgl = cb1.date_input("📅 Start Date Bulk:", value=datetime.date.today(), key="rts_bt_tgl")
@@ -8854,18 +9393,22 @@ elif menu == "📋 To Do List RTS":
             active_valid_idxs = set()
 
             for ib, r_b in ed_bt.iterrows():
+                c_b = _clean_cell_str(r_b.get("Category Task")) or "PM"
+                ca_b = _clean_cell_str(r_b.get("Category Activity")) or "Preventive Maintenance (PM)"
+                ac_b = _clean_cell_str(r_b.get("Activity")) or c_b
+                st_b_raw = _clean_cell_str(r_b.get("Status Task")) or "Waiting Update"
+                is_stby_b = is_todolist_standby_task(c_b, ca_b, ac_b, st_b_raw)
                 s_b = _clean_cell_str(r_b.get("Site ID"))
                 f_b = _clean_cell_str(r_b.get("FME Name"))
-                if not s_b or not f_b:
+                if not f_b or (not s_b and not is_stby_b):
                     continue
+                if is_stby_b and not s_b:
+                    s_b = "STANDBY (Waiting Site)"
                 active_valid_idxs.add(ib)
-                c_b = _clean_cell_str(r_b.get("Category Task")) or "PM"
                 rl_b, def_cl_b = fme_info_map.get(f_b, ("TE", "Palangkaraya Kota"))
                 cl_b = _clean_cell_str(r_b.get("Cluster")) or def_cl_b
-                ca_b = _clean_cell_str(r_b.get("Category Activity")) or "Preventive Maintenance (PM)"
                 da_b = _clean_cell_str(r_b.get("Detail Activity"))
-                ac_b = _clean_cell_str(r_b.get("Activity")) or c_b
-                st_b = _clean_cell_str(r_b.get("Status Task")) or "Waiting Update"
+                st_b = "Waiting Site Tshoot/Backup" if (is_stby_b and st_b_raw == "Waiting Update") else st_b_raw
                 rm_b = _clean_cell_str(r_b.get("Remark Kerjaan"))
                 ed_b = tgl_auto if st_b == "Done" else ""
 
@@ -8932,9 +9475,11 @@ elif menu == "📋 To Do List RTS":
             with st.container(border=True):
                 c1, c2, c3 = st.columns(3)
                 in_cat = c1.selectbox("🏷️ Category Task *:", list(TODO_CATEGORY_PRIORITY.keys()), key="rts_in_cat")
+                is_in_stby = is_todolist_standby_task(in_cat)
                 def_prio = TODO_CATEGORY_PRIORITY.get(in_cat, "P2")
                 in_prio = c2.selectbox("⚡ Prioritas (Auto):", ["P1", "P2", "P3"], index=["P1", "P2", "P3"].index(def_prio), key=f"rts_in_prio_{in_cat}")
-                in_site = c3.selectbox("📍 Site ID (Master PLK) *:", [""] + site_plk_list_td, key="rts_in_site")
+                site_lbl_in = "📍 Site ID (Opsional untuk Standby):" if is_in_stby else "📍 Site ID (Master PLK) *:"
+                in_site = c3.selectbox(site_lbl_in, [""] + site_plk_list_td, key="rts_in_site")
 
                 c4, c5, c6 = st.columns(3)
                 in_fme = c4.selectbox("👷 FME Name (Master Tim PLK) *:", [""] + fme_plk_active_td, key="rts_in_fme")
@@ -8949,12 +9494,14 @@ elif menu == "📋 To Do List RTS":
                 c7, c8, c9 = st.columns(3)
                 cl_opts_in = DAILY_CLUSTER_PLK_OPTS + ([def_cl] if def_cl and def_cl not in DAILY_CLUSTER_PLK_OPTS else [])
                 in_cl = c7.selectbox("🗺️ Cluster:", cl_opts_in, index=cl_opts_in.index(def_cl) if def_cl in cl_opts_in else 0, key=f"rts_in_cl_{in_fme}")
-                in_cat_act = c8.selectbox("⚙️ Category Activity:", TODO_CAT_ACTIVITY_OPTS, key="rts_in_cact")
-                in_status = c9.selectbox("🚦 Status Task Awal:", TODO_STATUS_OPTS, index=0, key="rts_in_st")
+                def_ca_idx = TODO_CAT_ACTIVITY_OPTS.index("Standby / Leave / Admin") if is_in_stby else 0
+                in_cat_act = c8.selectbox("⚙️ Category Activity:", TODO_CAT_ACTIVITY_OPTS, index=def_ca_idx, key=f"rts_in_cact_{in_cat}")
+                def_st_idx = TODO_STATUS_OPTS.index("Waiting Site Tshoot/Backup") if is_in_stby else 0
+                in_status = c9.selectbox("🚦 Status Task Awal:", TODO_STATUS_OPTS, index=def_st_idx, key=f"rts_in_st_{in_cat}")
 
                 c10, c11 = st.columns(2)
-                in_det_act = c10.text_input("📝 Detail Activity:", placeholder="Cth: Cek Recti Drop & Reset Modul", key="rts_in_dact")
-                in_act = c11.text_input("🔧 Activity:", placeholder="Cth: Troubleshoot Power / PM SPS", key="rts_in_act")
+                in_det_act = c10.text_input("📝 Detail Activity:", placeholder="Cth: Standby on-call cluster / Cek Recti Drop", key="rts_in_dact")
+                in_act = c11.text_input("🔧 Activity:", placeholder="Cth: Waiting Site Tshoot/Backup / PM SPS", key="rts_in_act")
 
                 c12, c13, c14 = st.columns([1, 1, 2])
                 in_start = c12.date_input("📅 Start Date *:", value=datetime.date.today(), key="rts_in_sdate")
@@ -8962,15 +9509,20 @@ elif menu == "📋 To Do List RTS":
                 in_end_str = c13.date_input("📅 End Date:", value=in_start, key="rts_in_edate").strftime("%Y-%m-%d") if use_end else ""
                 in_rem = c14.text_input("💬 Remark Kerjaan:", placeholder="Catatan tambahan / instruksi RTS...", key="rts_in_rem")
 
+                if is_in_stby:
+                    st.info("📡 **Mode Standby Aktif:** Tim **tidak usah isi SIDATA** — status otomatis **`Waiting Site Tshoot/Backup`** dan Site ID boleh dikosongkan.")
+
                 if st.button("🚀 SIMPAN PLAN HARIAN RTS KE CLOUD (`ToDoList_RTS`)", type="primary", use_container_width=True, key="btn_save_rts_single"):
-                    if not in_site or not in_fme:
-                        st.error("⚠️ Site ID dan FME Name wajib dipilih!")
+                    is_stby_sub = is_todolist_standby_task(in_cat, in_cat_act, in_act, in_status)
+                    site_save_val = in_site if in_site else ("STANDBY (Waiting Site)" if is_stby_sub else "")
+                    if not in_fme or (not site_save_val):
+                        st.error("⚠️ FME Name dan Site ID wajib dipilih (Site ID opsional khusus mode Standby)!")
                     else:
                         rec_td = {
                             "Task_ID": f"TD-{in_start.strftime('%Y%m%d')}-{datetime.datetime.now().strftime('%H%M%S')}-{_pysecrets.token_hex(2)}",
                             "Category Task": in_cat,
                             "Prioritas": in_prio,
-                            "Site ID": in_site,
+                            "Site ID": site_save_val,
                             "FME Name": in_fme,
                             "Role": in_role,
                             "RTS Name": in_rts,
@@ -9331,127 +9883,351 @@ elif menu == "📋 To Do List RTS":
                         st.error(f"Gagal memproses file Excel To Do List: {e}")
 
 # =========================================================================
-# MENU 6: LOGISTIK & SPMS (MANAJEMEN STOK GUDANG)
+# MENU 6: LOGISTIK & SPMS (MULTI-NOP PLK & PBU + DROPDOWN SPESIFIK MATERIAL & MANUAL)
 # =========================================================================
 elif menu == "📦 Logistik & SPMS":
-    st.markdown("<h1 style='text-align: center;'>📦 Manajemen Logistik & SPMS</h1>", unsafe_allow_html=True)
-    st.markdown("<p style='text-align: center; opacity: 0.8;'>Sistem Pencatatan Barang Masuk (Inbound), Barang Keluar (Outbound), dan Auto-Kalkulasi Stok.</p>", unsafe_allow_html=True)
-    
-    headers_standar = ["Tanggal", "Tipe Transaksi", "Kategori", "Merek / Nama Barang", "Untuk Genset/Mesin", "Jumlah", "PIC / Pengambil", "Site ID", "Keterangan"]
-    df_log, ok_log = gsheet_read_df("Data Logistik", headers_standar)
-    sheet_logistik = gsheet_get_or_create_ws("Data Logistik", headers_standar)
+    df_log, ok_log = gsheet_read_df("Data Logistik", COLS_DATA_LOGISTIK)
+    sheet_logistik = gsheet_get_or_create_ws("Data Logistik", COLS_DATA_LOGISTIK)
     if not ok_log or sheet_logistik is None:
         st.error("⚠️ **PENTING:** Gagal menyambung ke sheet **'Data Logistik'** di Spreadsheet Utama Anda.")
         st.stop()
-    
-    # Proteksi Darurat jika nama kolom masih belum terbaca sempurna
-    if 'Tipe Transaksi' not in df_log.columns: df_log['Tipe Transaksi'] = ''
-    if 'Merek / Nama Barang' not in df_log.columns: df_log['Merek / Nama Barang'] = ''
-    if 'Jumlah' not in df_log.columns: df_log['Jumlah'] = '0'
-    if 'Kategori' not in df_log.columns: df_log['Kategori'] = ''
-    
-    tab_in, tab_out, tab_dash = st.tabs(["📥 Inbound (Barang Masuk)", "📤 Outbound (Ambil Barang)", "📊 Dashboard Stok & Ekspor"])
-    
-    kategori_opsi = ["Filter Oli", "Filter Solar", "Filter Udara", "Oli Mesin", "Water Separator", "Sparepart Genset", "Modul Kontroler", "Material CME", "Lainnya"]
-    
-    with tab_in:
+
+    # Pastikan header sheet Data Logistik memuat kolom baru (NOP & Part Number) tanpa merusak data lama
+    try:
+        cur_hdr_log = _gsheet_retry(sheet_logistik.row_values, 1)
+        miss_hdr = [c for c in COLS_DATA_LOGISTIK if c not in cur_hdr_log]
+        if miss_hdr:
+            new_hdr_log = cur_hdr_log + miss_hdr
+            if len(new_hdr_log) > sheet_logistik.col_count:
+                _gsheet_retry(sheet_logistik.resize, rows=sheet_logistik.row_count, cols=len(new_hdr_log) + 4)
+            _gsheet_retry(sheet_logistik.update, range_name="A1", values=[new_hdr_log])
+            _gs_cached_ws_and_head.clear()
+    except Exception:
+        pass
+
+    for col_req in COLS_DATA_LOGISTIK:
+        if col_req not in df_log.columns:
+            df_log[col_req] = ""
+    # Backward compatibility: transaksi lama yang kolom NOP-nya kosong dianggap Palangkaraya
+    if not df_log.empty:
+        df_log.loc[df_log["NOP"].astype(str).str.strip().isin(["", "nan", "None"]), "NOP"] = "Palangkaraya"
+
+    df_mat_cat = load_logistik_material_catalog()
+
+    tot_in_all = int((df_log["Tipe Transaksi"].astype(str).str.upper() == "INBOUND").sum()) if not df_log.empty else 0
+    tot_out_all = int((df_log["Tipe Transaksi"].astype(str).str.upper() == "OUTBOUND").sum()) if not df_log.empty else 0
+    cnt_plk_log = int((df_log["NOP"].astype(str).str.lower() == "palangkaraya").sum()) if not df_log.empty else 0
+    cnt_pbu_log = int((df_log["NOP"].astype(str).str.lower().str.contains("pangkalan")).sum()) if not df_log.empty else 0
+
+    ux_hero(
+        "SPMS & WAREHOUSE CONTROL · PLK & PBU",
+        "Manajemen Logistik & SPMS Multi-NOP",
+        "Pencatatan Inbound/Outbound Gudang NOP Palangkaraya & NOP Pangkalan Bun dengan dropdown spesifik Part Filter Genset & tambah material manual otomatis tersimpan.",
+        stats=[
+            (f"{len(df_mat_cat)}", "Master Part & Material"),
+            (f"{cnt_plk_log}", "Transaksi NOP PLK"),
+            (f"{cnt_pbu_log}", "Transaksi NOP PBU"),
+            (f"{tot_in_all} / {tot_out_all}", "Total In / Out")
+        ]
+    )
+
+    _lg_flash = st.session_state.pop("logistik_flash", None)
+    if _lg_flash:
+        st.success(_lg_flash)
+
+    log_nav = st.radio(
+        "Sub-Menu Logistik:",
+        [
+            "📥 1. Inbound (Barang Masuk)",
+            "📤 2. Outbound (Ambil Barang)",
+            "📊 3. Dashboard Stok & Ekspor",
+            "🗂️ 4. Katalog Master Part & Material"
+        ],
+        horizontal=True,
+        key="logistik_sub_nav",
+        label_visibility="collapsed"
+    )
+    st.markdown("<hr style='margin: 8px 0 18px 0;'>", unsafe_allow_html=True)
+
+    # ---------------------------------------------------------------------
+    # SUB-1: INBOUND (BARANG MASUK) — MULTI-NOP + DROPDOWN MATERIAL + MANUAL
+    # ---------------------------------------------------------------------
+    if log_nav == "📥 1. Inbound (Barang Masuk)":
         st.markdown("### 📥 Form Barang Masuk Gudang (Inbound)")
         with st.container(border=True):
             c1, c2 = st.columns(2)
             with c1:
-                tgl_in = st.date_input("📅 Tanggal Masuk", key="in_tgl")
-                kat_in = st.selectbox("📂 Kategori Barang", kategori_opsi, key="in_kat")
-                nama_in = st.text_input("🏷️ Merek / Nama Barang Lengkap (Wajib)", placeholder="Cth: Filter Oli Donaldson / Oli Meditran SX", key="in_nama")
+                nop_in = st.selectbox("🏢 Area NOP Gudang *", LOGISTIK_NOP_OPTS, key="in_nop")
+                tgl_in = st.date_input("📅 Tanggal Masuk", value=datetime.date.today(), key="in_tgl")
+                kat_in = st.selectbox("📂 Kategori Barang *", LOGISTIK_KATEGORI_OPTS, key="in_kat")
             with c2:
-                genset_in = st.text_input("⚙️ Diperuntukkan Untuk Tipe Genset", placeholder="Cth: Perkins 20kVA / Kubota / Umum", key="in_gen")
-                qty_in = st.number_input("📦 Jumlah Masuk (Pcs/Liter)", min_value=1, value=1, key="in_qty")
-                pic_in = st.text_input("👨‍💼 PIC / Penerima Gudang", placeholder="Nama penerima barang", key="in_pic")
-            ket_in = st.text_input("📝 Keterangan (Opsional)", placeholder="Cth: DO dari pusat / Pembelian lokal", key="in_ket")
-            
-            if st.button("💾 SIMPAN DATA MASUK (INBOUND)", type="primary", use_container_width=True, key="btn_in"):
-                if not nama_in: st.error("⚠️ Merek/Nama Barang Wajib diisi!")
+                # Filter dropdown material sesuai kategori (jika tidak ada di kategori itu, tetap tampilkan opsi Semua + Manual)
+                df_cat_sub = df_mat_cat[df_mat_cat["Kategori"].astype(str).str.lower() == kat_in.lower()]
+                show_all_cat_in = st.checkbox("Tampilkan semua material lintas kategori", value=df_cat_sub.empty, key="in_show_all_cat")
+                df_pick_in = df_mat_cat if show_all_cat_in else df_cat_sub
+
+                mat_opt_map = {}
+                mat_opts_in = []
+                for _, rm in df_pick_in.iterrows():
+                    lbl_m = f"{rm['Nama_Material']}  [{rm['Merk_Genset']}]"
+                    if lbl_m not in mat_opt_map:
+                        mat_opt_map[lbl_m] = rm.to_dict()
+                        mat_opts_in.append(lbl_m)
+                mat_opts_in.append("➕ Tambah Material Baru (Manual)")
+
+                sel_mat_in = st.selectbox("🏷️ Pilih Spesifik Material / Part Number *", mat_opts_in, key="in_mat_sel")
+
+                is_manual_in = (sel_mat_in == "➕ Tambah Material Baru (Manual)")
+                if is_manual_in:
+                    nama_in = st.text_input("✏️ Ketik Nama Material / Merek Baru *", placeholder="Cth: Filter Udara Perkins / Belt Fan 13x1125", key="in_nama_man").strip()
+                    pn_in = st.text_input("🔢 Part Number (Opsional)", placeholder="Cth: Donalson P822768", key="in_pn_man").strip()
+                    genset_in = st.text_input("⚙️ Untuk Tipe Genset / Mesin *", placeholder="Cth: Perkins 20kVA / Kubota / Umum", key="in_gen_man").strip()
+                    save_to_master_in = st.checkbox("💾 Simpan material baru ini ke Master Dropdown agar muncul otomatis selanjutnya", value=True, key="in_save_master")
                 else:
-                    with st.spinner("Menyimpan stok ke Database..."):
-                        row_in = [tgl_in.strftime("%Y-%m-%d"), "INBOUND", kat_in, nama_in, genset_in, qty_in, pic_in, "-", ket_in]
-                        _gsheet_retry(sheet_logistik.insert_row, row_in, index=2); gsheet_read_df.clear()
-                    st.success(f"✅ Berhasil! {qty_in} qty '{nama_in}' telah ditambahkan ke dalam stok gudang.")
+                    picked_m = mat_opt_map[sel_mat_in]
+                    nama_in = str(picked_m["Nama_Material"])
+                    pn_in = str(picked_m["Part_Number"])
+                    genset_in = str(picked_m["Merk_Genset"])
+                    save_to_master_in = False
+                    st.info(f"🔖 **Part Number:** `{pn_in}` &nbsp;|&nbsp; ⚙️ **Genset/Mesin:** `{genset_in}` &nbsp;|&nbsp; 📦 **Satuan:** `{picked_m.get('Satuan', 'Pcs')}`")
+
+            c3, c4, c5 = st.columns(3)
+            qty_in = c3.number_input("📦 Jumlah Masuk (Pcs/Liter) *", min_value=1, value=1, key="in_qty")
+            fme_in_list = load_master_tim_names("PLK" if nop_in == "Palangkaraya" else "PBU")
+            pic_in_sel = c4.selectbox("👨‍💼 PIC / Penerima Gudang", ["- Ketik Manual -"] + fme_in_list, key="in_pic_sel") if fme_in_list else "- Ketik Manual -"
+            pic_in = c4.text_input("Ketik Nama PIC Penerima:", placeholder="Nama penerima barang", key="in_pic_txt") if pic_in_sel == "- Ketik Manual -" else pic_in_sel
+            ket_in = c5.text_input("📝 Keterangan (Opsional)", placeholder="Cth: DO pusat / Pembelian lokal", key="in_ket")
+
+            if st.button("💾 SIMPAN DATA MASUK (INBOUND)", type="primary", use_container_width=True, key="btn_in"):
+                if not nama_in:
+                    st.error("⚠️ Spesifik Material / Nama Barang wajib diisi!")
+                else:
+                    with st.spinner("Menyimpan stok Inbound ke Database..."):
+                        full_nm_in = f"{nama_in} — {pn_in}" if (is_manual_in and pn_in and pn_in.lower() not in nama_in.lower()) else nama_in
+                        if is_manual_in and save_to_master_in:
+                            gsheet_append_row("Master_Material_Logistik", COLS_MASTER_MATERIAL, {
+                                "Kategori": kat_in,
+                                "Merk_Genset": genset_in or "Umum",
+                                "Part_Number": pn_in or "-",
+                                "Nama_Material": full_nm_in,
+                                "Satuan": "Liter" if kat_in == "Oli Mesin" else "Pcs",
+                                "Sumber": f"Manual ({nop_in})"
+                            })
+                        row_dict_in = {
+                            "Tanggal": tgl_in.strftime("%Y-%m-%d"),
+                            "Tipe Transaksi": "INBOUND",
+                            "Kategori": kat_in,
+                            "Merek / Nama Barang": full_nm_in,
+                            "Untuk Genset/Mesin": genset_in or "-",
+                            "Jumlah": str(qty_in),
+                            "PIC / Pengambil": pic_in.strip() or "-",
+                            "Site ID": "-",
+                            "Keterangan": ket_in.strip() or "-",
+                            "NOP": nop_in,
+                            "Part Number": pn_in or "-"
+                        }
+                        head_live_l = _gsheet_retry(sheet_logistik.row_values, 1) or COLS_DATA_LOGISTIK
+                        row_in = [str(row_dict_in.get(col_l, "")) for col_l in head_live_l]
+                        _gsheet_retry(sheet_logistik.insert_row, row_in, index=2)
+                        gsheet_read_df.clear()
+                    st.session_state["logistik_flash"] = f"✅ Berhasil! **{qty_in}** `{full_nm_in}` masuk ke stok gudang **NOP {nop_in}**."
                     st.rerun()
-                    
-    with tab_out:
+
+    # ---------------------------------------------------------------------
+    # SUB-2: OUTBOUND (AMBIL BARANG) — MULTI-NOP + FME & SITE SESUAI NOP + DROPDOWN MATERIAL
+    # ---------------------------------------------------------------------
+    elif log_nav == "📤 2. Outbound (Ambil Barang)":
         st.markdown("### 📤 Form Pengambilan Barang (Outbound)")
         with st.container(border=True):
-            st.info("💡 **Catatan:** Pilih Merek Barang yang sudah terdaftar di stok, atau ketik manual jika tidak ada.")
-            c3, c4 = st.columns(2)
-            with c3:
-                tgl_out = st.date_input("📅 Tanggal Pengambilan", key="out_tgl")
-                kat_out = st.selectbox("📂 Kategori Barang Keluar", kategori_opsi, key="out_kat")
-                
-                stok_tersedia = df_log[df_log['Tipe Transaksi'] == 'INBOUND']['Merek / Nama Barang'].unique().tolist() if not df_log.empty else []
-                if stok_tersedia:
-                    nama_out = st.selectbox("🏷️ Pilih Merek / Nama Barang dari Stok", ["- Ketik Manual / Barang Baru -"] + stok_tersedia, key="out_nama_sel")
-                    if nama_out == "- Ketik Manual / Barang Baru -":
-                        nama_out = st.text_input("Ketik Merek / Nama Barang:", key="out_nama_txt")
+            co1, co2 = st.columns(2)
+            with co1:
+                nop_out = st.selectbox("🏢 Area NOP Gudang *", LOGISTIK_NOP_OPTS, key="out_nop")
+                tgl_out = st.date_input("📅 Tanggal Pengambilan", value=datetime.date.today(), key="out_tgl")
+                kat_out = st.selectbox("📂 Kategori Barang Keluar *", LOGISTIK_KATEGORI_OPTS, key="out_kat")
+            with co2:
+                # Hitung sisa stok per barang pada NOP terpilih agar tampil di dropdown
+                stok_map_nop = {}
+                if not df_log.empty:
+                    df_ln = df_log[df_log["NOP"].astype(str).str.lower() == nop_out.lower()].copy()
+                    df_ln["Jumlah"] = pd.to_numeric(df_ln["Jumlah"], errors="coerce").fillna(0)
+                    for nm_b, grp_b in df_ln.groupby("Merek / Nama Barang"):
+                        in_q = grp_b[grp_b["Tipe Transaksi"].astype(str).str.upper() == "INBOUND"]["Jumlah"].sum()
+                        out_q = grp_b[grp_b["Tipe Transaksi"].astype(str).str.upper() == "OUTBOUND"]["Jumlah"].sum()
+                        stok_map_nop[str(nm_b).strip()] = int(in_q - out_q)
+
+                df_cat_out = df_mat_cat[df_mat_cat["Kategori"].astype(str).str.lower() == kat_out.lower()]
+                show_all_out = st.checkbox("Tampilkan semua material lintas kategori", value=df_cat_out.empty, key="out_show_all_cat")
+                df_pick_out = df_mat_cat if show_all_out else df_cat_out
+
+                out_opt_map = {}
+                out_opts = []
+                # 1. Item yg ada stok di NOP ini pada kategori terpilih
+                for nm_s, sisa_s in sorted(stok_map_nop.items()):
+                    if sisa_s > 0:
+                        lb_s = f"📦 [Stok {nop_out}: {sisa_s}] {nm_s}"
+                        out_opt_map[lb_s] = {"Nama_Material": nm_s, "Part_Number": "-", "Merk_Genset": "-"}
+                        out_opts.append(lb_s)
+                # 2. Item dari Master Part Filter (List Name Part Filter.xlsx + Manual Cloud)
+                for _, rm in df_pick_out.iterrows():
+                    nm_m = str(rm["Nama_Material"])
+                    sisa_m = stok_map_nop.get(nm_m, 0)
+                    lb_m = f"{nm_m} [{rm['Merk_Genset']}] · Stok: {sisa_m}"
+                    if lb_m not in out_opt_map:
+                        out_opt_map[lb_m] = rm.to_dict()
+                        out_opts.append(lb_m)
+                out_opts.append("➕ Tambah Material Manual")
+
+                sel_mat_out = st.selectbox("🏷️ Pilih Spesifik Material / Part Number *", out_opts, key="out_mat_sel")
+                if sel_mat_out == "➕ Tambah Material Manual":
+                    nama_out = st.text_input("✏️ Ketik Nama Material / Part Number *", key="out_nama_txt").strip()
+                    pn_out = st.text_input("🔢 Part Number (Opsional)", key="out_pn_txt").strip()
+                    gen_out = st.text_input("⚙️ Untuk Tipe Genset / Mesin", key="out_gen_txt").strip()
                 else:
-                    nama_out = st.text_input("🏷️ Merek / Nama Barang Keluar", key="out_nama_txt")
-                    
-            with c4:
-                qty_out = st.number_input("📦 Jumlah Diambil (Pcs/Liter)", min_value=1, value=1, key="out_qty")
-                fme_plk_list = load_master_tim_names("PLK")
-                site_plk_list, _ = load_site_master_plk()
-                pic_out = st.selectbox("👷 Nama Tim / FME Pengambil", [""] + fme_plk_list, key="out_pic") if fme_plk_list else st.text_input("👷 FME / Tim Pengambil")
-                site_out = st.selectbox("📍 Digunakan Untuk Site Target", [""] + site_plk_list, key="out_site") if site_plk_list else st.text_input("📍 Digunakan Untuk Site")
-                
-            ket_out = st.text_input("📝 Keterangan Pengerjaan", placeholder="Cth: PM Genset / Perbaikan Breakdown...", key="out_ket")
-            
+                    pm_o = out_opt_map[sel_mat_out]
+                    nama_out = str(pm_o["Nama_Material"])
+                    pn_out = str(pm_o.get("Part_Number", "-"))
+                    gen_out = str(pm_o.get("Merk_Genset", "-"))
+
+            co3, co4, co5 = st.columns(3)
+            qty_out = co3.number_input("📦 Jumlah Diambil (Pcs/Liter) *", min_value=1, value=1, key="out_qty")
+            if nop_out == "Palangkaraya":
+                fme_out_list = load_master_tim_names("PLK")
+                site_out_list, _ = load_site_master_plk()
+            else:
+                fme_out_list = load_master_tim_names("PBU")
+                site_out_list, _ = load_site_master_pbu()
+
+            pic_out = co4.selectbox(f"👷 Nama Tim / FME ({nop_out}) *", [""] + fme_out_list, key=f"out_pic_{nop_out}") if fme_out_list else co4.text_input("👷 FME / Tim Pengambil *", key="out_pic_man")
+            site_out = co5.selectbox(f"📍 Site Target ({nop_out}) *", [""] + site_out_list, key=f"out_site_{nop_out}") if site_out_list else co5.text_input("📍 Digunakan Untuk Site *", key="out_site_man")
+            ket_out = st.text_input("📝 Keterangan Pengerjaan", placeholder="Cth: PM Genset / Ganti Filter Oli & Solar...", key="out_ket")
+
             if st.button("🚀 SIMPAN PENGAMBILAN & POTONG STOK", type="primary", use_container_width=True, key="btn_out"):
-                if not nama_out or not pic_out or not site_out: 
+                if not nama_out or not pic_out or not site_out:
                     st.error("⚠️ Nama Barang, Nama FME, dan Site Target wajib diisi agar bisa dilacak!")
                 else:
                     with st.spinner("Memotong stok dan merekam data..."):
-                        row_out = [tgl_out.strftime("%Y-%m-%d"), "OUTBOUND", kat_out, nama_out, "-", qty_out, pic_out, site_out, ket_out]
-                        _gsheet_retry(sheet_logistik.insert_row, row_out, index=2); gsheet_read_df.clear()
-                    st.success(f"✅ Pengambilan tercatat! {qty_out} qty '{nama_out}' telah dikeluarkan untuk Site {site_out}.")
+                        row_dict_out = {
+                            "Tanggal": tgl_out.strftime("%Y-%m-%d"),
+                            "Tipe Transaksi": "OUTBOUND",
+                            "Kategori": kat_out,
+                            "Merek / Nama Barang": nama_out,
+                            "Untuk Genset/Mesin": gen_out or "-",
+                            "Jumlah": str(qty_out),
+                            "PIC / Pengambil": pic_out,
+                            "Site ID": site_out,
+                            "Keterangan": ket_out.strip() or "-",
+                            "NOP": nop_out,
+                            "Part Number": pn_out or "-"
+                        }
+                        head_live_l = _gsheet_retry(sheet_logistik.row_values, 1) or COLS_DATA_LOGISTIK
+                        row_out = [str(row_dict_out.get(col_l, "")) for col_l in head_live_l]
+                        _gsheet_retry(sheet_logistik.insert_row, row_out, index=2)
+                        gsheet_read_df.clear()
+                    st.session_state["logistik_flash"] = f"✅ Pengambilan tercatat! **{qty_out}** `{nama_out}` dikeluarkan dari gudang **NOP {nop_out}** untuk Site `{site_out}`."
                     st.rerun()
-                    
-    with tab_dash:
-        st.markdown("### 📊 Kalkulasi Stok Otomatis (In vs Out)")
+
+    # ---------------------------------------------------------------------
+    # SUB-3: DASHBOARD STOK MULTI-NOP & EKSPOR
+    # ---------------------------------------------------------------------
+    elif log_nav == "📊 3. Dashboard Stok & Ekspor":
+        st.markdown("### 📊 Kalkulasi Stok Otomatis (NOP Palangkaraya & NOP Pangkalan Bun)")
         if df_log.empty:
             st.info("Belum ada data transaksi Logistik di dalam Database.")
         else:
             try:
+                cf_l1, cf_l2, cf_l3 = st.columns([1.2, 1.3, 1.8])
+                flt_nop_l = cf_l1.selectbox("🏢 Filter NOP:", ["Semua NOP"] + LOGISTIK_NOP_OPTS, key="dash_log_nop")
+                flt_kat_l = cf_l2.selectbox("📂 Filter Kategori:", ["Semua Kategori"] + LOGISTIK_KATEGORI_OPTS, key="dash_log_kat")
+                flt_q_l = cf_l3.text_input("🔍 Cari Material / Part Number / Site:", key="dash_log_q")
+
                 df_calc = df_log.copy()
-                df_calc['Jumlah'] = pd.to_numeric(df_calc['Jumlah'], errors='coerce').fillna(0)
-                
-                # Kalkulasi Inbound
-                df_in = df_calc[df_calc['Tipe Transaksi'] == 'INBOUND'].groupby(['Kategori', 'Merek / Nama Barang', 'Untuk Genset/Mesin'])['Jumlah'].sum().reset_index()
-                df_in.rename(columns={'Jumlah': 'Total Masuk'}, inplace=True)
-                
-                # Kalkulasi Outbound
-                df_out = df_calc[df_calc['Tipe Transaksi'] == 'OUTBOUND'].groupby(['Kategori', 'Merek / Nama Barang'])['Jumlah'].sum().reset_index()
-                df_out.rename(columns={'Jumlah': 'Total Keluar'}, inplace=True)
-                
-                # Gabungkan & Hitung Sisa
-                df_stok = pd.merge(df_in, df_out, on=['Kategori', 'Merek / Nama Barang'], how='left').fillna(0)
-                df_stok['Sisa Stok Tersedia'] = df_stok['Total Masuk'] - df_stok['Total Keluar']
-                
-                # Highlight Stok Habis
+                df_calc["Jumlah"] = pd.to_numeric(df_calc["Jumlah"], errors="coerce").fillna(0)
+                if flt_nop_l != "Semua NOP":
+                    df_calc = df_calc[df_calc["NOP"].astype(str).str.lower() == flt_nop_l.lower()]
+                if flt_kat_l != "Semua Kategori":
+                    df_calc = df_calc[df_calc["Kategori"].astype(str).str.lower() == flt_kat_l.lower()]
+                if flt_q_l.strip():
+                    ql = flt_q_l.strip().lower()
+                    df_calc = df_calc[df_calc.apply(lambda r: ql in f"{r['Merek / Nama Barang']} {r['Part Number']} {r['Untuk Genset/Mesin']} {r['Site ID']} {r['PIC / Pengambil']}".lower(), axis=1)]
+
+                df_in = df_calc[df_calc["Tipe Transaksi"].astype(str).str.upper() == "INBOUND"].groupby(
+                    ["NOP", "Kategori", "Merek / Nama Barang", "Part Number", "Untuk Genset/Mesin"], as_index=False
+                )["Jumlah"].sum().rename(columns={"Jumlah": "Total Masuk"})
+
+                df_out = df_calc[df_calc["Tipe Transaksi"].astype(str).str.upper() == "OUTBOUND"].groupby(
+                    ["NOP", "Kategori", "Merek / Nama Barang"], as_index=False
+                )["Jumlah"].sum().rename(columns={"Jumlah": "Total Keluar"})
+
+                df_stok = pd.merge(df_in, df_out, on=["NOP", "Kategori", "Merek / Nama Barang"], how="outer")
+                df_stok["Part Number"] = df_stok["Part Number"].fillna("-")
+                df_stok["Untuk Genset/Mesin"] = df_stok["Untuk Genset/Mesin"].fillna("-")
+                df_stok["Total Masuk"] = df_stok["Total Masuk"].fillna(0)
+                df_stok["Total Keluar"] = df_stok["Total Keluar"].fillna(0)
+                df_stok["Sisa Stok Tersedia"] = df_stok["Total Masuk"] - df_stok["Total Keluar"]
+                df_stok = df_stok.sort_values(["NOP", "Sisa Stok Tersedia"], ascending=[True, True]).reset_index(drop=True)
+
+                kl1, kl2, kl3, kl4 = st.columns(4)
+                kl1.metric("📦 Jenis Material", f"{len(df_stok)} Item")
+                kl2.metric("🟢 Stok Aman (>0)", f"{int((df_stok['Sisa Stok Tersedia'] > 0).sum())} Item")
+                kl3.metric("🔴 Stok Habis / Minus", f"{int((df_stok['Sisa Stok Tersedia'] <= 0).sum())} Item")
+                kl4.metric("🔄 Total Transaksi", f"{len(df_calc)} Log")
+
                 def color_stock(val):
-                    color = '#FF5252' if val <= 0 else '#00E676'
+                    color = '#EF4444' if val <= 0 else '#10B981'
                     return f'color: {color}; font-weight: bold;'
-                
-                st.dataframe(df_stok.style.map(color_stock, subset=['Sisa Stok Tersedia']), use_container_width=True)
-                
+
+                st.dataframe(df_stok.style.map(color_stock, subset=["Sisa Stok Tersedia"]), use_container_width=True, hide_index=True)
+
+                with st.expander(f"📜 Riwayat Lengkap Transaksi In / Out ({len(df_calc)} Baris)", expanded=False):
+                    cols_riw = ["Tanggal", "NOP", "Tipe Transaksi", "Kategori", "Merek / Nama Barang", "Part Number", "Untuk Genset/Mesin", "Jumlah", "PIC / Pengambil", "Site ID", "Keterangan"]
+                    st.dataframe(df_calc[[c for c in cols_riw if c in df_calc.columns]], use_container_width=True, hide_index=True)
+
                 st.markdown("### 📥 Ekspor & Rekap Laporan Logistik")
                 c_dl1, c_dl2 = st.columns(2)
                 with c_dl1:
-                    csv_riwayat = df_log.to_csv(index=False).encode('utf-8')
-                    st.download_button("📥 Download Riwayat Keluar-Masuk (CSV)", data=csv_riwayat, file_name=f"Riwayat_In_Out_Logistik_{datetime.date.today()}.csv", mime="text/csv", use_container_width=True)
+                    csv_riwayat = df_calc.to_csv(index=False).encode("utf-8")
+                    st.download_button("📥 Download Riwayat Keluar-Masuk (CSV)", data=csv_riwayat, file_name=f"Riwayat_In_Out_Logistik_{flt_nop_l}_{datetime.date.today()}.csv", mime="text/csv", use_container_width=True)
                 with c_dl2:
-                    csv_stok = df_stok.to_csv(index=False).encode('utf-8')
-                    st.download_button("📊 Download Ringkasan Stok (CSV)", data=csv_stok, file_name=f"Sisa_Stok_Logistik_{datetime.date.today()}.csv", mime="text/csv", type="primary", use_container_width=True)
-                    
+                    csv_stok = df_stok.to_csv(index=False).encode("utf-8")
+                    st.download_button("📊 Download Ringkasan Stok (CSV)", data=csv_stok, file_name=f"Sisa_Stok_Logistik_{flt_nop_l}_{datetime.date.today()}.csv", mime="text/csv", type="primary", use_container_width=True)
             except Exception as e:
                 st.error(f"Terjadi kesalahan saat mengalkulasi stok: {e}")
+
+    # ---------------------------------------------------------------------
+    # SUB-4: KATALOG MASTER PART FILTER & TAMBAH MATERIAL MANUAL
+    # ---------------------------------------------------------------------
+    else:
+        st.markdown("### 🗂️ Katalog Master Part Filter & Spesifik Material Dropdown")
+        st.info("💡 Daftar di bawah bersumber dari **`List Name Part Filter.xlsx`** ditambah material manual yang disimpan ke Google Sheets tab **`Master_Material_Logistik`**. Semua item langsung tersedia di dropdown Inbound & Outbound (PLK & PBU).")
+
+        with st.container(border=True):
+            st.markdown("#### ➕ Tambah Material Baru ke Dropdown Master")
+            cm1, cm2, cm3, cm4 = st.columns([1.2, 1.4, 1.4, 1.0])
+            m_kat = cm1.selectbox("Kategori:", LOGISTIK_KATEGORI_OPTS, key="mm_kat")
+            m_gen = cm2.text_input("Merk Genset / Peruntukan:", placeholder="Cth: PERKINS / DEUTZ / Umum", key="mm_gen")
+            m_pn = cm3.text_input("Part Number / Tipe:", placeholder="Cth: Sakura C-1142 / 15W-40", key="mm_pn")
+            m_sat = cm4.selectbox("Satuan:", ["Pcs", "Liter", "Set", "Unit", "Meter", "Roll", "Box"], key="mm_sat")
+            m_nm = st.text_input("Nama Material Tampil di Dropdown (Opsional — kosong = otomatis):", placeholder="Cth: Filter Oli PERKINS — Sakura C-1142", key="mm_nm")
+            if st.button("💾 SIMPAN KE MASTER DROPDOWN LOGISTIK", type="primary", use_container_width=True, key="btn_save_mm"):
+                if not m_pn.strip() and not m_nm.strip():
+                    st.error("⚠️ Isi minimal Part Number atau Nama Material!")
+                else:
+                    nm_final = m_nm.strip() or f"{m_kat} {m_gen.strip() or 'Umum'} — {m_pn.strip()}"
+                    if gsheet_append_row("Master_Material_Logistik", COLS_MASTER_MATERIAL, {
+                        "Kategori": m_kat, "Merk_Genset": m_gen.strip() or "Umum",
+                        "Part_Number": m_pn.strip() or "-", "Nama_Material": nm_final,
+                        "Satuan": m_sat, "Sumber": "Manual Admin"
+                    }):
+                        st.session_state["logistik_flash"] = f"✅ Material `{nm_final}` berhasil ditambahkan ke Master Dropdown!"
+                        st.rerun()
+
+        q_cat_m = st.text_input("🔍 Cari di Katalog Master Part & Material:", key="mm_search")
+        df_cat_v = df_mat_cat.copy()
+        if q_cat_m.strip():
+            ql = q_cat_m.strip().lower()
+            df_cat_v = df_cat_v[df_cat_v.apply(lambda r: ql in f"{r['Kategori']} {r['Merk_Genset']} {r['Part_Number']} {r['Nama_Material']}".lower(), axis=1)]
+        st.dataframe(df_cat_v, use_container_width=True, hide_index=True)
+
 # =========================================================================
 # MENU 7: EXECUTIVE PROJECT DASHBOARD (TERPISAH & TERPROTEKSI SANDI)
 # =========================================================================
