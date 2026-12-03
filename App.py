@@ -4445,6 +4445,646 @@ def build_trk_berkas_excel(df_all):
     return buf.getvalue()
 
 # =============================================================================
+# 💰 ENGINE SiDAVID KEUANGAN & COST CONTROL (ASET, PREPAID 5 NOP, SEWA, OPS, MBP RH & P&L)
+# =============================================================================
+SIDAVID_5_NOPS = ["Pontianak", "Palangkaraya", "Pangkalan Bun", "Tarakan", "Banjarmasin"]
+SIDAVID_FIN_BULAN_OPTS = [
+    "2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06",
+    "2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"
+]
+
+COLS_SD_ASET = [
+    "No_Asset", "Nama_Akun", "Nama_Barang", "Lokasi", "NOP_Cluster", "ID_Project",
+    "Brand_Genset", "No_Polisi", "Peruntukan", "Tgl_Perolehan", "Umur_Ekonomis",
+    "Nilai_Perolehan", "Penyusutan_Bulan", "Depresiasi_Periode", "Akum_Depresiasi",
+    "Nilai_Buku", "Periode_Terakhir"
+]
+COLS_SD_PREPAID = [
+    "Row_Src", "Location", "Label", "Partner", "Date", "Debit",
+    "NOP_Asal", "Periode", "Kredit_Bulan", "Saldo_Akhir", "Kredit_YTD_2026"
+]
+COLS_SD_SEWA = [
+    "Periode", "NOP", "Cluster", "Vendor", "Jenis_Unit", "Kategori_Unit",
+    "Unit", "Harga_Satuan", "Total_Sewa"
+]
+COLS_SD_OPS = [
+    "Periode", "Tanggal", "NOP", "Cluster", "Kategori_Ops", "Kategori_Group",
+    "PIC", "No_Polisi", "No_Tiket", "Deskripsi", "Qty_Liter", "Harga_Satuan", "Total_Biaya"
+]
+COLS_SD_MBP = [
+    "Periode", "NOP", "Cluster_TO", "Ticket_SWFM", "Site_ID", "Site_Name",
+    "PIC", "RH_Time_Jam", "RH_HM_Jam", "RH_Final_Jam", "Liter_Est"
+]
+COLS_SD_EXTRA_PNL = [
+    "Record_ID", "Periode", "NOP", "Cluster", "Tipe_Pos", "Kategori",
+    "Deskripsi", "Nominal_Rp", "PIC_Input", "Updated_At"
+]
+
+SIDAVID_EXTRA_TIPE_OPTS = [
+    "Beban: Service Mobil",
+    "Beban: Gaji SDM",
+    "Beban: Operasional Tambahan",
+    "Pendapatan: Penagihan BBM Backup",
+    "Pendapatan: PO FME Resource Base",
+    "Pendapatan: Lainnya / SVA"
+]
+
+def _sd_fnum(v):
+    if v is None or (isinstance(v, float) and v != v):
+        return 0.0
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    s = str(v).strip()
+    if not s or s.lower() in ("nan", "none", "-", "#ref!", "#n/a", "#value!", "#div/0!"):
+        return 0.0
+    try:
+        return float(s.replace(",", ""))
+    except Exception:
+        return _trk_parse_rupiah(s)
+
+def sidavid_classify_5nop(label="", desc="", loc="", prj=""):
+    """Klasifikasi cerdas ke 5 NOP fokus (Pontianak, Palangkaraya, Pangkalan Bun, Tarakan, Banjarmasin) atau Regional Kalimantan."""
+    t1 = f"{label} {desc}".upper()
+    t2 = str(loc or "").upper()
+    prj_u = str(prj or "").upper()
+    t3 = "" if ("NOP BANJARMASIN, NOP PONTIANAK" in prj_u or "5 NOP" in prj_u) else prj_u
+
+    for txt in (t1, t2, t3):
+        if not txt.strip():
+            continue
+        hits = []
+        if any(k in txt for k in ["PONTIANAK", "PTK", "SINGKAWANG", "SINTANG", "KALBAR", "MEMPAWAH", "SANGGAU", "PUTUSSIBAU"]):
+            hits.append("Pontianak")
+        if any(k in txt for k in ["PALANGKARAYA", "PALANGKA RAYA", "PLK", "BARITO", "KAPUAS", "MUARA TEWEH", "BUNTOK", "KASONGAN", "PURUK CAHU"]):
+            hits.append("Palangkaraya")
+        if any(k in txt for k in ["PANGKALANBUN", "PANGKALAN BUN", "PBUN", "PBU", "SAMPIT", "KETAPANG", "SUKAMARA", "LAMANDAU", "SERUYAN", "KOTAWARINGIN"]):
+            hits.append("Pangkalan Bun")
+        if any(k in txt for k in ["TARAKAN", "TRK", "KALTARA", "TANJUNG SELOR", "MALINAU", "NUNUKAN", "BERAU", "BULUNGAN"]):
+            hits.append("Tarakan")
+        if any(k in txt for k in ["BANJARMASIN", "BJM", "BANUA", "KALSEL", "BANJARBARU", "MARTAPURA", "BATULICIN", "KOTABARU", "TABALONG"]):
+            hits.append("Banjarmasin")
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return "Regional Kalimantan"
+        if any(k in txt for k in ["BALIKPAPAN", "SAMARINDA", "KALTIM", "BONTANG", "SANGATTA", "SANGATA", "SAJATENG", "SENDAKOTA", "SAMOSIR"]):
+            return "Non-5 NOP (Kaltim)"
+    return "Regional Kalimantan"
+
+def _sd_norm_month_str(val):
+    s = str(val or "").strip()
+    if not s or s.lower() in ("nan", "none", "-"):
+        return "2026-10"
+    if len(s) >= 7 and s[:4].isdigit() and s[4] == "-":
+        return s[:7]
+    sl = s.lower()
+    m_map = {
+        "jan": "01", "feb": "02", "mar": "03", "apr": "04", "mei": "05", "may": "05",
+        "jun": "06", "jul": "07", "agu": "08", "aug": "08", "sep": "09",
+        "okt": "10", "oct": "10", "nov": "11", "des": "12", "dec": "12"
+    }
+    yr = "2026"
+    m_yr = re.search(r"20\d{2}", s)
+    if m_yr:
+        yr = m_yr.group(0)
+    for k, mm in m_map.items():
+        if k in sl:
+            return f"{yr}-{mm}"
+    return "2026-10"
+
+def sidavid_parse_buku_bantu(file_or_path, only_kalimantan=True):
+    """Parser Buku Bantu Aset Tetap (Sheet 'Depreciations') -> DataFrame aset & depresiasi bulanan."""
+    import openpyxl as _oxl
+    wb = _oxl.load_workbook(file_or_path, read_only=True, data_only=True)
+    sh_name = "Depreciations" if "Depreciations" in wb.sheetnames else wb.sheetnames[0]
+    rows = list(wb[sh_name].iter_rows(values_only=True))
+    wb.close()
+    if len(rows) < 5:
+        return pd.DataFrame(columns=COLS_SD_ASET), {}
+
+    hdr = rows[3]
+    month_cols = []
+    for ci, h in enumerate(hdr):
+        if isinstance(h, (datetime.datetime, datetime.date)):
+            month_cols.append((h.strftime("%Y-%m"), ci))
+        elif h is not None and re.match(r"^20\d{2}-\d{2}", str(h).strip()):
+            month_cols.append((str(h).strip()[:7], ci))
+
+    out = []
+    monthly_totals = {m: 0.0 for m, _ in month_cols}
+    latest_m_lbl = month_cols[-1][0] if month_cols else "2026-10"
+
+    for m_lbl, m_ci in reversed(month_cols):
+        if any(_sd_fnum(r[m_ci]) > 0 for r in rows[4:min(len(rows), 120)] if len(r) > m_ci):
+            latest_m_lbl = m_lbl
+            break
+    latest_ci = next((ci for m, ci in month_cols if m == latest_m_lbl), 33)
+
+    for rv in rows[4:]:
+        if len(rv) < 23:
+            continue
+        nama_brg = str(rv[3] or "").strip()
+        if not nama_brg or nama_brg.lower() in ("total", "grand total"):
+            continue
+        lok = str(rv[4] or "").strip()
+        if only_kalimantan and "kalimantan" not in lok.lower():
+            continue
+        prj = str(rv[6] or "").strip()
+        ket = str(rv[14] or "").strip()
+        peruntukan = str(rv[15] or "").strip()
+        nopol = str(rv[10] or "").strip()
+        nop_c = sidavid_classify_5nop(f"{nama_brg} {nopol}", f"{ket} {peruntukan}", lok, prj)
+        dep_last = _sd_fnum(rv[latest_ci]) if len(rv) > latest_ci else _sd_fnum(rv[22])
+
+        for m_lbl, m_ci in month_cols:
+            if len(rv) > m_ci:
+                monthly_totals[m_lbl] += _sd_fnum(rv[m_ci])
+
+        out.append({
+            "No_Asset": str(rv[5] or "").strip() or "-",
+            "Nama_Akun": str(rv[2] or "").strip() or "-",
+            "Nama_Barang": nama_brg,
+            "Lokasi": lok or "-",
+            "NOP_Cluster": nop_c,
+            "ID_Project": prj or "-",
+            "Brand_Genset": str(rv[7] or "").strip(),
+            "No_Polisi": nopol,
+            "Peruntukan": peruntukan or "-",
+            "Tgl_Perolehan": str(rv[17] or "")[:10],
+            "Umur_Ekonomis": str(rv[18] or ""),
+            "Nilai_Perolehan": round(_sd_fnum(rv[21]), 2),
+            "Penyusutan_Bulan": round(_sd_fnum(rv[22]), 2),
+            "Depresiasi_Periode": round(dep_last, 2),
+            "Akum_Depresiasi": round(_sd_fnum(rv[36]) if len(rv) > 36 else 0.0, 2),
+            "Nilai_Buku": round(_sd_fnum(rv[37]) if len(rv) > 37 else 0.0, 2),
+            "Periode_Terakhir": latest_m_lbl
+        })
+    return pd.DataFrame(out, columns=COLS_SD_ASET), monthly_totals
+
+def sidavid_parse_prepaid_others(file_or_path, target_month="OKTOBER 2026"):
+    """Parser Prepaid Others -> memisahkan 5 NOP fokus + alokasi Regional Kalimantan per bulan."""
+    import openpyxl as _oxl
+    wb = _oxl.load_workbook(file_or_path, read_only=True, data_only=True)
+    ws = wb[wb.sheetnames[0]]
+    rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+    if len(rows) < 2:
+        return pd.DataFrame(columns=COLS_SD_PREPAID), []
+
+    hdr = rows[0]
+    m2026 = []
+    for ci, h in enumerate(hdr):
+        hs = str(h or "").strip()
+        if "SALDO" in hs.upper() and "2026" in hs:
+            m_lbl = hs.upper().replace("SALDO ", "").strip()
+            m2026.append((m_lbl, ci - 2, ci))
+    if not m2026:
+        return pd.DataFrame(columns=COLS_SD_PREPAID), []
+
+    pick_m = next((x for x in m2026 if x[0] == target_month.upper()), m2026[-1])
+    m_name, k_ci, s_ci = pick_m
+    ym_code = _sd_norm_month_str(m_name)
+
+    out = []
+    for r_i, rv in enumerate(rows[1:], 2):
+        loc = str(rv[0] or "").strip() if len(rv) > 0 else ""
+        lbl = str(rv[1] or "").strip() if len(rv) > 1 else ""
+        if not lbl and not loc:
+            continue
+        if loc.lower() in ("0", "total", "grand total") or lbl.lower() in ("total", "grand total"):
+            continue
+        prj = str(rv[8] or "").strip() if len(rv) > 8 else ""
+        desc = str(rv[10] or "").strip() if len(rv) > 10 else ""
+        nop_c = sidavid_classify_5nop(lbl, desc, loc, prj)
+        k_val = _sd_fnum(rv[k_ci]) if len(rv) > k_ci else 0.0
+        s_val = _sd_fnum(rv[s_ci]) if len(rv) > s_ci else 0.0
+        k_ytd = sum(_sd_fnum(rv[ki]) for _, ki, _ in m2026 if len(rv) > ki)
+
+        out.append({
+            "Row_Src": str(r_i),
+            "Location": loc,
+            "Label": lbl,
+            "Partner": str(rv[2] or "").strip() if len(rv) > 2 else "",
+            "Date": str(rv[5] or "")[:10] if len(rv) > 5 else "",
+            "Debit": round(_sd_fnum(rv[6]) if len(rv) > 6 else 0.0, 2),
+            "NOP_Asal": nop_c,
+            "Periode": ym_code,
+            "Kredit_Bulan": round(k_val, 2),
+            "Saldo_Akhir": round(s_val, 2),
+            "Kredit_YTD_2026": round(k_ytd, 2)
+        })
+    return pd.DataFrame(out, columns=COLS_SD_PREPAID), [m for m, _, _ in m2026]
+
+def sidavid_allocate_prepaid_5nop(df_prep):
+    """Menghitung beban Prepaid Others per 5 NOP (Langsung + Alokasi rata 1/5 dari Regional Kalimantan)."""
+    if df_prep is None or df_prep.empty:
+        return pd.DataFrame()
+    df_p = df_prep.copy()
+    for c in ("Kredit_Bulan", "Saldo_Akhir", "Kredit_YTD_2026"):
+        df_p[c] = pd.to_numeric(df_p[c], errors="coerce").fillna(0.0)
+    reg_sub = df_p[df_p["NOP_Asal"] == "Regional Kalimantan"]
+    reg_k = float(reg_sub["Kredit_Bulan"].sum())
+    reg_s = float(reg_sub["Saldo_Akhir"].sum())
+    reg_ytd = float(reg_sub["Kredit_YTD_2026"].sum())
+    share_k = reg_k / 5.0
+    share_s = reg_s / 5.0
+    share_ytd = reg_ytd / 5.0
+
+    rows = []
+    for nop_nm in SIDAVID_5_NOPS:
+        sub = df_p[df_p["NOP_Asal"] == nop_nm]
+        dk = float(sub["Kredit_Bulan"].sum())
+        ds = float(sub["Saldo_Akhir"].sum())
+        dy = float(sub["Kredit_YTD_2026"].sum())
+        rows.append({
+            "NOP": nop_nm,
+            "Item_Aktif": int((sub["Kredit_Bulan"] > 0).sum()),
+            "Kredit_Langsung": round(dk, 2),
+            "Alokasi_Regional_Kal": round(share_k, 2),
+            "Total_Beban_Bulan": round(dk + share_k, 2),
+            "Saldo_Langsung": round(ds, 2),
+            "Saldo_Alokasi_Reg": round(share_s, 2),
+            "Total_Saldo_Akhir": round(ds + share_s, 2),
+            "Total_Kredit_YTD_2026": round(dy + share_ytd, 2)
+        })
+    return pd.DataFrame(rows)
+
+def sidavid_parse_sewa_mobil_genset(file_or_path):
+    """Parser Sewa Mobil & Genset 2026 -> membaca Resume bulanan + detail vendor/unit per bulan (JAN..OKT 2026)."""
+    import openpyxl as _oxl
+    wb = _oxl.load_workbook(file_or_path, read_only=True, data_only=True)
+    sheet_names = list(wb.sheetnames)
+
+    def _cluster_to_nop(cl_str):
+        cu = str(cl_str or "").strip().upper()
+        if any(k in cu for k in ["TARAKAN", "TRK"]): return "Tarakan"
+        if any(k in cu for k in ["PALANGKA", "BARITO", "PLK"]): return "Palangkaraya"
+        if any(k in cu for k in ["PANGKALAN", "SAMPIT", "KETAPANG", "PBUN", "PBU"]): return "Pangkalan Bun"
+        if any(k in cu for k in ["PONTIANAK", "SINGKAWANG", "SINTANG", "PTK"]): return "Pontianak"
+        if any(k in cu for k in ["BANJARMASIN", "BJM"]): return "Banjarmasin"
+        return "Regional Kalimantan"
+
+    detail_rows = []
+    month_sheets = [s for s in sheet_names if "2026" in s.upper()]
+    for sh in month_sheets:
+        ym = _sd_norm_month_str(sh)
+        ws = wb[sh]
+        for rv in ws.iter_rows(min_row=2, values_only=True):
+            if len(rv) < 6:
+                continue
+            vnd = str(rv[0] or "").strip()
+            cl = str(rv[1] or "").strip()
+            jns = str(rv[2] or "").strip()
+            tot = _sd_fnum(rv[5])
+            if not cl or not jns or tot <= 0:
+                continue
+            if cl.lower() in ("cluster", "total") or vnd.lower() in ("nama vendor", "total"):
+                continue
+            jl = jns.lower()
+            kat_u = "Genset" if "genset" in jl else ("Mobil" if "mobil" in jl else "Lainnya")
+            detail_rows.append({
+                "Periode": ym,
+                "NOP": _cluster_to_nop(cl),
+                "Cluster": cl,
+                "Vendor": vnd or "-",
+                "Jenis_Unit": jns,
+                "Kategori_Unit": kat_u,
+                "Unit": round(_sd_fnum(rv[3]), 2),
+                "Harga_Satuan": round(_sd_fnum(rv[4]), 2),
+                "Total_Sewa": round(tot, 2)
+            })
+
+    resume_rows = []
+    if "Resume" in sheet_names:
+        ws_r = wb["Resume"]
+        r_vals = list(ws_r.iter_rows(values_only=True))
+        if len(r_vals) >= 3:
+            m_hdr = r_vals[1]
+            cur_nop = ""
+            for rv in r_vals[2:]:
+                if len(rv) < 3:
+                    continue
+                if rv[0] and str(rv[0]).strip():
+                    cur_nop = str(rv[0]).strip()
+                cl_r = str(rv[1] or "").strip()
+                if not cl_r:
+                    continue
+                nop_norm = _cluster_to_nop(f"{cur_nop} {cl_r}")
+                for ci in range(2, min(len(rv), len(m_hdr))):
+                    val_m = _sd_fnum(rv[ci])
+                    if val_m > 0 and m_hdr[ci]:
+                        resume_rows.append({
+                            "Periode": _sd_norm_month_str(f"{m_hdr[ci]} 2026"),
+                            "NOP": nop_norm,
+                            "Cluster": cl_r,
+                            "Total_Sewa": round(val_m, 2)
+                        })
+    wb.close()
+    return pd.DataFrame(detail_rows, columns=COLS_SD_SEWA), pd.DataFrame(resume_rows)
+
+def sidavid_parse_ops_excel(file_or_path, sheet_name="Ops Juli-Okt"):
+    """Parser Operational Excel (sheet 'Ops Juli-Okt' atau sheet bulanan '26_10'/'26_11'/'BIAYA')."""
+    import openpyxl as _oxl
+    wb = _oxl.load_workbook(file_or_path, read_only=True, data_only=True)
+    sh_use = sheet_name if sheet_name in wb.sheetnames else (
+        next((s for s in wb.sheetnames if "ops" in s.lower()), wb.sheetnames[0])
+    )
+    ws = wb[sh_use]
+    rows = []
+    for rv in ws.iter_rows(max_col=28, values_only=True):
+        rows.append(rv)
+    wb.close()
+    if len(rows) < 5:
+        return pd.DataFrame(columns=COLS_SD_OPS), sh_use
+
+    hdr_idx = 3
+    for i_r in range(min(10, len(rows))):
+        lows = [str(x or "").strip().lower() for x in rows[i_r]]
+        if any("kategori ops" in c or "pic/request" in c for c in lows):
+            hdr_idx = i_r
+            break
+    hdr = [str(x or "").strip().lower() for x in rows[hdr_idx]]
+
+    def _cidx(kws, default_i):
+        for kw in kws:
+            for idx_c, h in enumerate(hdr):
+                if kw == h:
+                    return idx_c
+        for kw in kws:
+            for idx_c, h in enumerate(hdr):
+                if kw in h:
+                    return idx_c
+        return default_i
+
+    i_per = _cidx(["periode", "bln"], 1)
+    i_tgl = _cidx(["tanggal"], 3)
+    i_pic = _cidx(["pic/request", "pic"], 4)
+    i_nop = _cidx(["nop"], 5)
+    i_cl = _cidx(["cluster"], 6)
+    i_kat = _cidx(["kategori ops"], 7)
+    i_des = _cidx(["deskripsi"], 8)
+    i_npl = _cidx(["no. polisi", "no, polisi", "nopol"], 9)
+    i_qty = _cidx(["jumlah bbm", "qty"], 16)
+    i_hrg = _cidx(["harga per liter", "harga"], 17)
+    i_tot = _cidx(["total biaya"], 18)
+    i_tkt = _cidx(["no tiket", "tiket"], 19)
+
+    out = []
+    for rv in rows[hdr_idx + 1:]:
+        if len(rv) <= i_tot:
+            continue
+        tot_v = _sd_fnum(rv[i_tot])
+        if tot_v <= 0:
+            continue
+        kat_raw = str(rv[i_kat] or "").strip() if len(rv) > i_kat else ""
+        ku = kat_raw.upper()
+        if "GENSET" in ku:
+            k_grp = "BBM Genset"
+        elif "BBM" in ku and ("R4" in ku or "MOBIL" in ku):
+            k_grp = "BBM Mobil (R4)"
+        elif "BBM" in ku and ("R2" in ku or "MOTOR" in ku):
+            k_grp = "BBM Motor (R2)"
+        elif "SERVICE" in ku:
+            k_grp = "Service Mobil"
+        elif "MATERIAL" in ku:
+            k_grp = "Material"
+        elif "SPAREPART" in ku or "KIRIM" in ku:
+            k_grp = "Pengiriman Sparepart"
+        elif "INAP" in ku or "HOTEL" in ku:
+            k_grp = "Penginapan"
+        elif "SUPPORT" in ku:
+            k_grp = "Support / Admin"
+        else:
+            k_grp = kat_raw.title() if kat_raw else "Lainnya"
+
+        per_raw = str(rv[i_per] or "").strip() if len(rv) > i_per else ""
+        tgl_raw = str(rv[i_tgl] or "")[:10] if len(rv) > i_tgl else ""
+        ym = _sd_norm_month_str(per_raw if per_raw else tgl_raw)
+        nop_raw = str(rv[i_nop] or "Pangkalan Bun").strip() if len(rv) > i_nop else "Pangkalan Bun"
+        cl_raw = str(rv[i_cl] or "").strip() if len(rv) > i_cl else ""
+        if cl_raw in ("#N/A", "0", ""):
+            cl_raw = "PANGKALANBUN"
+        nop_norm = sidavid_classify_5nop(cl_raw, "", nop_raw, "")
+        if nop_norm == "Regional Kalimantan":
+            nop_norm = "Pangkalan Bun"
+
+        tkt_raw = str(rv[i_tkt] or "").strip().upper() if len(rv) > i_tkt else ""
+        if tkt_raw in ("0", "NAN", "NONE", "-"):
+            tkt_raw = ""
+
+        out.append({
+            "Periode": ym,
+            "Tanggal": tgl_raw,
+            "NOP": nop_norm,
+            "Cluster": cl_raw,
+            "Kategori_Ops": kat_raw or "-",
+            "Kategori_Group": k_grp,
+            "PIC": str(rv[i_pic] or "").strip() if len(rv) > i_pic else "-",
+            "No_Polisi": str(rv[i_npl] or "").strip() if len(rv) > i_npl else "",
+            "No_Tiket": tkt_raw,
+            "Deskripsi": str(rv[i_des] or "").strip() if len(rv) > i_des else "-",
+            "Qty_Liter": round(_sd_fnum(rv[i_qty]) if len(rv) > i_qty else 0.0, 2),
+            "Harga_Satuan": round(_sd_fnum(rv[i_hrg]) if len(rv) > i_hrg else 0.0, 2),
+            "Total_Biaya": round(tot_v, 2)
+        })
+    return pd.DataFrame(out, columns=COLS_SD_OPS), sh_use
+
+def sidavid_parse_mbp_tickets(file_or_path, period_filter=("2026-07", "2026-08", "2026-09", "2026-10", "2026-11")):
+    """Streaming parser cepat untuk file RAW Data Backup PIC MBP (aman untuk file 60+ MB, otomatis abaikan #REF!)."""
+    import openpyxl as _oxl
+    wb = _oxl.load_workbook(file_or_path, read_only=True, data_only=True)
+    sh_use = "RAW" if "RAW" in wb.sheetnames else wb.sheetnames[0]
+    ws = wb[sh_use]
+    out = []
+    try:
+        for rv in ws.iter_rows(min_row=3, values_only=True):
+            if len(rv) < 38:
+                continue
+            tb = str(rv[26] or "").strip().lower()
+            if tb != "backup":
+                continue
+            per_v = rv[82] if len(rv) > 82 and rv[82] is not None else rv[10]
+            ym = _sd_norm_month_str(per_v)
+            if period_filter and ym not in period_filter:
+                continue
+            rh_t = _sd_fnum(rv[32])
+            rh_h = _sd_fnum(rv[35])
+            rh_f = _sd_fnum(rv[36])
+            if rh_f <= 0:
+                rh_f = rh_h if rh_h > 0 else rh_t
+            lit = _sd_fnum(rv[37])
+            if lit <= 0 and rh_f > 0:
+                lit = round(rh_f * 2.6, 2)
+
+            nop_raw = str(rv[18] or "Pangkalan Bun").strip()
+            cl_raw = str(rv[7] or "").strip()
+            nop_norm = sidavid_classify_5nop(cl_raw, "", nop_raw, "")
+            if nop_norm == "Regional Kalimantan":
+                nop_norm = "Pangkalan Bun"
+
+            out.append({
+                "Periode": ym,
+                "NOP": nop_norm,
+                "Cluster_TO": cl_raw or "-",
+                "Ticket_SWFM": str(rv[1] or "").strip().upper(),
+                "Site_ID": str(rv[4] or "").strip().upper(),
+                "Site_Name": str(rv[5] or "").strip(),
+                "PIC": str(rv[17] or "").strip(),
+                "RH_Time_Jam": round(rh_t, 2),
+                "RH_HM_Jam": round(rh_h, 2),
+                "RH_Final_Jam": round(rh_f, 2),
+                "Liter_Est": round(lit, 2)
+            })
+    except ValueError:
+        # Beberapa file Excel menyimpan tag <autoFilter> non-standar setelah </sheetData>; semua baris data sudah selesai terbaca.
+        pass
+    finally:
+        wb.close()
+    return pd.DataFrame(out, columns=COLS_SD_MBP)
+
+def sidavid_build_pnl_5nop(df_aset, df_prepaid, df_sewa, df_ops, df_extra, periode_filter="2026-10"):
+    """Membangun Laporan P&L Terpadu per 5 NOP (Pendapatan PO FME + BBM Backup vs Depresiasi, Prepaid, Sewa, Ops, Service Mobil, Gaji SDM)."""
+    df_p_alloc = sidavid_allocate_prepaid_5nop(df_prepaid) if (df_prepaid is not None and not df_prepaid.empty) else pd.DataFrame()
+
+    dep_direct = {n: 0.0 for n in SIDAVID_5_NOPS}
+    dep_reg = 0.0
+    if df_aset is not None and not df_aset.empty:
+        da = df_aset.copy()
+        da["Depresiasi_Periode"] = pd.to_numeric(da["Depresiasi_Periode"], errors="coerce").fillna(0.0)
+        for n in SIDAVID_5_NOPS:
+            dep_direct[n] = float(da[da["NOP_Cluster"] == n]["Depresiasi_Periode"].sum())
+        dep_reg = float(da[da["NOP_Cluster"] == "Regional Kalimantan"]["Depresiasi_Periode"].sum())
+
+    sewa_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    if df_sewa is not None and not df_sewa.empty:
+        ds = df_sewa.copy()
+        ds["Total_Sewa"] = pd.to_numeric(ds["Total_Sewa"], errors="coerce").fillna(0.0)
+        if periode_filter != "Semua Periode":
+            ds = ds[ds["Periode"] == periode_filter]
+        for n in SIDAVID_5_NOPS:
+            sewa_map[n] = float(ds[ds["NOP"] == n]["Total_Sewa"].sum())
+
+    ops_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    if df_ops is not None and not df_ops.empty:
+        do = df_ops.copy()
+        do["Total_Biaya"] = pd.to_numeric(do["Total_Biaya"], errors="coerce").fillna(0.0)
+        if periode_filter != "Semua Periode":
+            do = do[do["Periode"] == periode_filter]
+        for n in SIDAVID_5_NOPS:
+            ops_map[n] = float(do[do["NOP"] == n]["Total_Biaya"].sum())
+
+    srv_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    gaji_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    ops_tmb_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    rev_bbm_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    rev_po_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+    rev_oth_map = {n: 0.0 for n in SIDAVID_5_NOPS}
+
+    if df_extra is not None and not df_extra.empty:
+        de = df_extra.copy()
+        de["Nominal_Rp"] = pd.to_numeric(de["Nominal_Rp"], errors="coerce").fillna(0.0)
+        if periode_filter != "Semua Periode":
+            de = de[de["Periode"] == periode_filter]
+        for _, rw in de.iterrows():
+            nm_n = str(rw.get("NOP", "")).strip()
+            tp = str(rw.get("Tipe_Pos", "")).strip()
+            val = float(rw.get("Nominal_Rp", 0.0))
+            targets = SIDAVID_5_NOPS if nm_n == "Regional Kalimantan" else ([nm_n] if nm_n in SIDAVID_5_NOPS else [])
+            if not targets:
+                continue
+            share_v = val / len(targets)
+            for tn in targets:
+                if "Service Mobil" in tp: srv_map[tn] += share_v
+                elif "Gaji SDM" in tp: gaji_map[tn] += share_v
+                elif "Operasional Tambahan" in tp: ops_tmb_map[tn] += share_v
+                elif "BBM Backup" in tp: rev_bbm_map[tn] += share_v
+                elif "PO FME" in tp: rev_po_map[tn] += share_v
+                elif "Pendapatan" in tp: rev_oth_map[tn] += share_v
+
+    pnl_rows = []
+    for n in SIDAVID_5_NOPS:
+        dep_n = dep_direct[n] + (dep_reg / 5.0)
+        prep_n = float(df_p_alloc[df_p_alloc["NOP"] == n]["Total_Beban_Bulan"].sum()) if not df_p_alloc.empty else 0.0
+        sewa_n = sewa_map[n]
+        ops_n = ops_map[n] + ops_tmb_map[n]
+        srv_n = srv_map[n]
+        gaji_n = gaji_map[n]
+        tot_cost = dep_n + prep_n + sewa_n + ops_n + srv_n + gaji_n
+
+        r_bbm = rev_bbm_map[n]
+        r_po = rev_po_map[n]
+        r_oth = rev_oth_map[n]
+        tot_rev = r_bbm + r_po + r_oth
+        net_m = tot_rev - tot_cost
+        m_pct = (net_m / tot_rev * 100.0) if tot_rev > 0 else 0.0
+
+        pnl_rows.append({
+            "NOP": n,
+            "Pendapatan_PO_FME": round(r_po, 2),
+            "Pendapatan_BBM_Backup": round(r_bbm, 2),
+            "Pendapatan_Lain": round(r_oth, 2),
+            "Total_Pendapatan": round(tot_rev, 2),
+            "Depresiasi_Aset": round(dep_n, 2),
+            "Prepaid_Others": round(prep_n, 2),
+            "Sewa_Mobil_Genset": round(sewa_n, 2),
+            "Biaya_Ops": round(ops_n, 2),
+            "Service_Mobil": round(srv_n, 2),
+            "Gaji_SDM": round(gaji_n, 2),
+            "Total_Biaya": round(tot_cost, 2),
+            "Net_Margin": round(net_m, 2),
+            "Margin_%": round(m_pct, 1)
+        })
+    return pd.DataFrame(pnl_rows)
+
+def sidavid_build_finance_excel(df_pnl, df_aset=None, df_prep_alloc=None, df_sewa=None, df_mbp_cmp=None):
+    """Export Excel multi-sheet Executive Finance & Cost Control SiDAVID."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    NAVY, ZEBRA = "0F2942", "F8FAFC"
+    thin = Side(style="thin", color="CBD5E1")
+    brd = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    def _write_df(ws, df_in, money_kws=("Pendapatan", "Biaya", "Depresiasi", "Prepaid", "Sewa", "Service", "Gaji", "Margin", "Kredit", "Saldo", "Nilai", "Total", "Selisih", "Tagih")):
+        if df_in is None or df_in.empty:
+            ws["A1"] = "Belum ada data."
+            return
+        cols = list(df_in.columns)
+        for ci, h in enumerate(cols, 1):
+            c = ws.cell(row=1, column=ci, value=str(h))
+            c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor=NAVY)
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True); c.border = brd
+        ws.row_dimensions[1].height = 26
+        ws.freeze_panes = "B2"
+        for ri, (_, rw) in enumerate(df_in.iterrows(), 2):
+            for ci, col_nm in enumerate(cols, 1):
+                val = rw[col_nm]
+                c = ws.cell(row=ri, column=ci, value=val); c.border = brd
+                if ri % 2 == 0:
+                    c.fill = PatternFill("solid", fgColor=ZEBRA)
+                if any(k.lower() in str(col_nm).lower() for k in money_kws) and "%" not in str(col_nm) and isinstance(val, (int, float)):
+                    c.number_format = "#,##0"
+        for ci, col_nm in enumerate(cols, 1):
+            ws.column_dimensions[get_column_letter(ci)].width = 24 if len(str(col_nm)) > 14 else 18
+
+    ws1 = wb.active; ws1.title = "PnL_5_NOP"
+    _write_df(ws1, df_pnl)
+    if df_prep_alloc is not None and not df_prep_alloc.empty:
+        _write_df(wb.create_sheet("Prepaid_Alokasi_5NOP"), df_prep_alloc)
+    if df_sewa is not None and not df_sewa.empty:
+        _write_df(wb.create_sheet("Sewa_Mobil_Genset"), df_sewa)
+    if df_mbp_cmp is not None and not df_mbp_cmp.empty:
+        _write_df(wb.create_sheet("Komparasi_MBP_RH"), df_mbp_cmp)
+    if df_aset is not None and not df_aset.empty:
+        _write_df(wb.create_sheet("Buku_Bantu_Aset"), df_aset)
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+# =============================================================================
 # 📦 ENGINE MASTER MATERIAL LOGISTIK (List Name Part Filter.xlsx + CLOUD + MULTI-NOP)
 # =============================================================================
 LOGISTIK_NOP_OPTS = ["Palangkaraya", "Pangkalan Bun"]
@@ -13353,8 +13993,8 @@ elif menu == "📋 Program NOP & Task Force":
 # MENU 13: SiDAVID (SYSTEM DATA VERIFIKASI INTERNAL)
 # =========================================================================
 elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
-    st.markdown("<h1 style='text-align: center;'>🛡️ SiDAVID — System Data Verifikasi Internal</h1>", unsafe_allow_html=True)
-    st.markdown("<p style='text-align: center; opacity: 0.85;'>Verifikasi Data Mateline (Sheet `Mateline`), Sertifikasi Tim (WAH, BA, BE), Mutasi Personel (Join/Keluar) & Validasi Data Internal Lainnya</p>", unsafe_allow_html=True)
+    st.markdown("<h1 style='text-align: center;'>🛡️ SiDAVID — Verifikasi Internal &amp; Cost Control</h1>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center; opacity: 0.85;'>Verifikasi Mateline, Sertifikasi WAH/BA/BE, Mutasi Tim + <b>Database Keuangan 5 NOP</b> (Depresiasi Aset, Prepaid Others, Sewa Mobil/Genset, Ops &amp; MBP RH, Service, Gaji SDM &amp; P&amp;L PO FME)</p>", unsafe_allow_html=True)
 
     fme_plk_list = load_master_tim_names("PLK")
     fme_pbu_list = load_master_tim_names("PBU")
@@ -13377,7 +14017,12 @@ elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
             "📡 1. Verifikasi Mateline",
             "🎓 2. Sertifikasi (WAH, BA, BE)",
             "👥 3. Data Tim (Join & Keluar)",
-            "🧩 4. Validasi Data Lainnya (Standby)"
+            "🧩 4. Validasi Data Lainnya (Standby)",
+            "🏢 5. Buku Bantu Depresiasi Aset",
+            "💳 6. Prepaid Others (5 NOP)",
+            "🚛 7. Sewa Mobil & Genset",
+            "⛽ 8. Ops & Komparasi MBP RH",
+            "💰 9. P&L (Service, Gaji, BBM & PO FME)"
         ],
         horizontal=True,
         key="sd_nav_radio",
@@ -13806,6 +14451,493 @@ elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
                     use_container_width=True,
                     key="sd_dl_lnn"
                 )
+
+    # =====================================================================
+    # TAB 5: BUKU BANTU DEPRESIASI ASET (DATABASE ASET & PENYUSUTAN BULANAN)
+    # =====================================================================
+    elif sd_nav == "🏢 5. Buku Bantu Depresiasi Aset":
+        st.markdown("### 🏢 Database Aset Tetap & Depresiasi Bulanan (Buku Bantu)")
+        st.info("💡 Unggah file **Buku Bantu Aset Tetap** (sheet `Depreciations`) untuk menyimpan database aset & beban depresiasi bulanan ke Cloud tab **`SiDAVID_Aset_Depresiasi`**, atau muat langsung dari file lokal server jika tersedia.")
+
+        df_as_cloud, _ = gsheet_read_df("SiDAVID_Aset_Depresiasi", COLS_SD_ASET)
+        with st.expander("📂 Import / Sinkronisasi Buku Bantu Aset Tetap (.xlsx)", expanded=df_as_cloud.empty):
+            ca1, ca2 = st.columns([2.2, 1.2])
+            up_as = ca1.file_uploader("Upload Excel Buku Bantu Aset Tetap:", type=["xlsx"], key="sd_up_aset")
+            only_kal_as = ca2.checkbox("Khusus Kantor Regional Kalimantan", value=True, key="sd_as_only_kal")
+            loc_as_path = _find_first_existing(["10. Buku Bantu Aset Tetap PT KUT Oktober 2026.xlsx"], "*Buku Bantu Aset*.xlsx")
+            use_loc_as = ca2.button("⚡ Muat dari File Lokal Server", use_container_width=True, disabled=(loc_as_path is None), key="sd_btn_loc_as")
+
+            src_as = up_as if up_as is not None else (loc_as_path if use_loc_as else None)
+            if src_as is not None:
+                try:
+                    with st.spinner("Membaca Buku Bantu Aset Tetap..."):
+                        df_as_new, m_tot_as = sidavid_parse_buku_bantu(src_as, only_kalimantan=only_kal_as)
+                    st.session_state["sd_as_preview"] = df_as_new
+                    st.session_state["sd_as_mtot"] = m_tot_as
+                    st.success(f"✅ Terbaca **{len(df_as_new)} aset** | Depresiasi bulan terakhir: **{sv_rp(df_as_new['Depresiasi_Periode'].sum())}**.")
+                except Exception as e_as:
+                    st.error(f"Gagal membaca Buku Bantu: {e_as}")
+
+            if "sd_as_preview" in st.session_state and not st.session_state["sd_as_preview"].empty:
+                df_prev_as = st.session_state["sd_as_preview"]
+                st.dataframe(df_prev_as.head(20), use_container_width=True, hide_index=True)
+                if st.button("💾 SIMPAN DATABASE ASET KE CLOUD (`SiDAVID_Aset_Depresiasi`)", type="primary", use_container_width=True, key="sd_save_as_cloud"):
+                    if gsheet_overwrite_ws("SiDAVID_Aset_Depresiasi", df_prev_as):
+                        st.session_state.pop("sd_as_preview", None)
+                        st.success(f"✅ {len(df_prev_as)} aset berhasil disimpan ke Google Sheets!")
+                        st.rerun()
+                    else:
+                        st.error("⚠️ Gagal menyimpan ke Google Sheets (cek koneksi `gcp_json`).")
+
+        df_as_show = st.session_state.get("sd_as_preview", df_as_cloud)
+        if df_as_show is not None and not df_as_show.empty:
+            df_as_n = df_as_show.copy()
+            for cn in ("Nilai_Perolehan", "Penyusutan_Bulan", "Depresiasi_Periode", "Akum_Depresiasi", "Nilai_Buku"):
+                df_as_n[cn] = pd.to_numeric(df_as_n[cn], errors="coerce").fillna(0.0)
+
+            fa1, fa2, fa3 = st.columns([1.3, 1.3, 1.8])
+            f_ak_as = fa1.selectbox("Filter Nama Akun:", ["Semua Akun"] + sorted(df_as_n["Nama_Akun"].astype(str).unique().tolist()), key="sd_as_fak")
+            f_nop_as = fa2.selectbox("Filter NOP / Alokasi:", ["Semua"] + sorted(df_as_n["NOP_Cluster"].astype(str).unique().tolist()), key="sd_as_fnop")
+            f_q_as = fa3.text_input("🔍 Cari Nama Barang / No. Polisi / No. Asset:", key="sd_as_fq")
+
+            df_af = df_as_n.copy()
+            if f_ak_as != "Semua Akun": df_af = df_af[df_af["Nama_Akun"] == f_ak_as]
+            if f_nop_as != "Semua": df_af = df_af[df_af["NOP_Cluster"] == f_nop_as]
+            if f_q_as.strip():
+                ql = f_q_as.strip().lower()
+                df_af = df_af[df_af.apply(lambda r: ql in f"{r['Nama_Barang']} {r['No_Polisi']} {r['No_Asset']} {r['ID_Project']} {r['Brand_Genset']}".lower(), axis=1)]
+
+            ka1, ka2, ka3, ka4 = st.columns(4)
+            ka1.metric("Jumlah Aset", f"{len(df_af)} Unit")
+            ka2.metric("Nilai Perolehan", sv_rp(df_af["Nilai_Perolehan"].sum()))
+            ka3.metric("Depresiasi / Bulan", sv_rp(df_af["Depresiasi_Periode"].sum()))
+            ka4.metric("Nilai Buku (NBV)", sv_rp(df_af["Nilai_Buku"].sum()))
+
+            if "sd_as_mtot" in st.session_state and st.session_state["sd_as_mtot"]:
+                mt_d = {k: v for k, v in st.session_state["sd_as_mtot"].items() if v > 0}
+                if mt_d:
+                    st.markdown("##### 📈 Tren Depresiasi Bulanan 2026")
+                    ui_bar_chart(pd.DataFrame({"Depresiasi (Rp)": list(mt_d.values())}, index=list(mt_d.keys())), color="#2563EB")
+
+            st.markdown("##### 📋 Ringkasan per Kategori Akun")
+            grp_ak = df_af.groupby("Nama_Akun").agg(
+                Unit=("Nama_Barang", "count"),
+                Nilai_Perolehan=("Nilai_Perolehan", "sum"),
+                Depresiasi_Bulan=("Depresiasi_Periode", "sum"),
+                Nilai_Buku=("Nilai_Buku", "sum")
+            ).reset_index()
+            st.dataframe(grp_ak, use_container_width=True, hide_index=True)
+
+            st.markdown("##### 🗂️ Database Detail Aset (Dapat Diedit Langsung)")
+            ed_as = st.data_editor(
+                df_af, use_container_width=True, hide_index=True,
+                column_config={
+                    "NOP_Cluster": st.column_config.SelectboxColumn("NOP / Alokasi", options=SIDAVID_5_NOPS + ["Regional Kalimantan"]),
+                    "Nilai_Perolehan": st.column_config.NumberColumn("Perolehan (Rp)", format="%.0f"),
+                    "Depresiasi_Periode": st.column_config.NumberColumn("Depresiasi/Bln (Rp)", format="%.0f"),
+                    "Nilai_Buku": st.column_config.NumberColumn("Nilai Buku (Rp)", format="%.0f")
+                },
+                key="sd_ed_as_tbl"
+            )
+            if st.button("💾 Simpan Perubahan Mapping NOP Aset ke Cloud", use_container_width=True, key="sd_btn_upd_as"):
+                if gsheet_overwrite_ws("SiDAVID_Aset_Depresiasi", ed_as):
+                    st.success("✅ Database Aset diperbarui di Cloud!")
+                    st.rerun()
+
+    # =====================================================================
+    # TAB 6: PREPAID OTHERS (BEBAN RUTIN BULANAN & ALOKASI 5 NOP + REGIONAL)
+    # =====================================================================
+    elif sd_nav == "💳 6. Prepaid Others (5 NOP)":
+        st.markdown("### 💳 Prepaid Others — Beban Amortisasi & Kredit Bulanan per 5 NOP")
+        st.info("💡 Fokus pada 5 NOP: **Pontianak, Palangkaraya, Pangkalan Bun, Tarakan, Banjarmasin**. Item dengan lokasi/project **Regional Kalimantan** otomatis dialokasikan proporsional (1/5 per NOP) agar total beban tiap cluster akurat.")
+
+        df_pr_cloud, _ = gsheet_read_df("SiDAVID_Prepaid_Others", COLS_SD_PREPAID)
+        with st.expander("📂 Import Excel Prepaid Others (`1182299 Prepaid Others..xlsx`)", expanded=df_pr_cloud.empty):
+            cp1, cp2 = st.columns([2.2, 1.2])
+            up_pr = cp1.file_uploader("Upload Excel Prepaid Others:", type=["xlsx"], key="sd_up_prep")
+            pick_m_pr = cp2.selectbox(
+                "Bulan Saldo/Kredit:",
+                ["OKTOBER 2026", "SEPTEMBER 2026", "AGUSTUS 2026", "JULI 2026", "JUNI 2026", "MEI 2026", "APRIL 2026", "MARET 2026", "FEBRUARI 2026", "JANUARI 2026"],
+                index=0, key="sd_pr_m_pick"
+            )
+            loc_pr_path = _find_first_existing(["1182299 Prepaid Others..xlsx"], "*Prepaid Others*.xlsx")
+            use_loc_pr = cp2.button("⚡ Muat dari File Lokal Server", use_container_width=True, disabled=(loc_pr_path is None), key="sd_btn_loc_pr")
+
+            src_pr = up_pr if up_pr is not None else (loc_pr_path if use_loc_pr else None)
+            if src_pr is not None:
+                try:
+                    with st.spinner("Menganalisa Prepaid Others & memetakan 5 NOP..."):
+                        df_pr_new, _ = sidavid_parse_prepaid_others(src_pr, target_month=pick_m_pr)
+                    st.session_state["sd_pr_preview"] = df_pr_new
+                    st.success(f"✅ Terbaca **{len(df_pr_new)} baris** untuk periode **{pick_m_pr}**.")
+                except Exception as e_pr:
+                    st.error(f"Gagal membaca Prepaid Others: {e_pr}")
+
+            if "sd_pr_preview" in st.session_state and not st.session_state["sd_pr_preview"].empty:
+                df_pp = st.session_state["sd_pr_preview"]
+                if st.button("💾 SIMPAN PREPAID OTHERS KE CLOUD (`SiDAVID_Prepaid_Others`)", type="primary", use_container_width=True, key="sd_save_pr_cloud"):
+                    if gsheet_overwrite_ws("SiDAVID_Prepaid_Others", df_pp):
+                        st.session_state.pop("sd_pr_preview", None)
+                        st.success(f"✅ {len(df_pp)} baris Prepaid Others tersimpan di Google Sheets!")
+                        st.rerun()
+                    else:
+                        st.error("⚠️ Gagal menyimpan ke Google Sheets.")
+
+        df_pr_show = st.session_state.get("sd_pr_preview", df_pr_cloud)
+        if df_pr_show is not None and not df_pr_show.empty:
+            df_pn = df_pr_show.copy()
+            for cn in ("Debit", "Kredit_Bulan", "Saldo_Akhir", "Kredit_YTD_2026"):
+                df_pn[cn] = pd.to_numeric(df_pn[cn], errors="coerce").fillna(0.0)
+
+            df_alloc = sidavid_allocate_prepaid_5nop(df_pn)
+            reg_pool_k = float(df_pn[df_pn["NOP_Asal"] == "Regional Kalimantan"]["Kredit_Bulan"].sum())
+
+            kp1, kp2, kp3, kp4 = st.columns(4)
+            kp1.metric("Total Beban Kredit 5 NOP", sv_rp(df_alloc["Total_Beban_Bulan"].sum()))
+            kp2.metric("Total Saldo Akhir 5 NOP", sv_rp(df_alloc["Total_Saldo_Akhir"].sum()))
+            kp3.metric("Pool Regional Kalimantan", sv_rp(reg_pool_k), delta=f"{sv_rp(reg_pool_k / 5.0)} / NOP")
+            kp4.metric("Item Aktif (Kredit > 0)", f"{int((df_pn['Kredit_Bulan'] > 0).sum())} Item")
+
+            st.markdown("##### 📊 Rekap Beban & Alokasi Regional Kalimantan per 5 NOP")
+            st.dataframe(
+                df_alloc.style.format({
+                    "Kredit_Langsung": "Rp {:,.0f}", "Alokasi_Regional_Kal": "Rp {:,.0f}",
+                    "Total_Beban_Bulan": "Rp {:,.0f}", "Saldo_Langsung": "Rp {:,.0f}",
+                    "Saldo_Alokasi_Reg": "Rp {:,.0f}", "Total_Saldo_Akhir": "Rp {:,.0f}",
+                    "Total_Kredit_YTD_2026": "Rp {:,.0f}"
+                }),
+                use_container_width=True, hide_index=True
+            )
+            ui_bar_chart(
+                df_alloc.set_index("NOP")[["Kredit_Langsung", "Alokasi_Regional_Kal"]].rename(
+                    columns={"Kredit_Langsung": "Beban Langsung NOP", "Alokasi_Regional_Kal": "Alokasi Regional (1/5)"}
+                ),
+                color=["#2563EB", "#F59E0B"], horizontal=True
+            )
+
+            st.markdown("##### 🔍 Detail Item Prepaid Others")
+            fp1, fp2, fp3 = st.columns([1.3, 1.2, 2.0])
+            f_nop_p = fp1.selectbox("Filter NOP Asal:", ["Semua"] + SIDAVID_5_NOPS + ["Regional Kalimantan", "Non-5 NOP (Kaltim)"], key="sd_pr_fnop")
+            f_act_p = fp2.checkbox("Hanya Item Aktif (Kredit/Saldo > 0)", value=True, key="sd_pr_fact")
+            f_q_p = fp3.text_input("🔍 Cari Label / Partner:", key="sd_pr_fq")
+
+            df_pf = df_pn.copy()
+            if f_nop_p != "Semua": df_pf = df_pf[df_pf["NOP_Asal"] == f_nop_p]
+            if f_act_p: df_pf = df_pf[(df_pf["Kredit_Bulan"] > 0) | (df_pf["Saldo_Akhir"].abs() > 1)]
+            if f_q_p.strip():
+                ql = f_q_p.strip().lower()
+                df_pf = df_pf[df_pf.apply(lambda r: ql in f"{r['Label']} {r['Partner']} {r['Location']}".lower(), axis=1)]
+            st.dataframe(df_pf[["NOP_Asal", "Date", "Label", "Partner", "Debit", "Kredit_Bulan", "Saldo_Akhir", "Kredit_YTD_2026"]], use_container_width=True, hide_index=True)
+
+    # =====================================================================
+    # TAB 7: SEWA MOBIL & GENSET (TANGGUNGAN SEWA BULANAN PER NOP/CLUSTER)
+    # =====================================================================
+    elif sd_nav == "🚛 7. Sewa Mobil & Genset":
+        st.markdown("### 🚛 Tanggungan Sewa Mobil & Genset 2026 (Per NOP, Cluster & Vendor)")
+        df_sw_cloud, _ = gsheet_read_df("SiDAVID_Sewa_Unit", COLS_SD_SEWA)
+
+        with st.expander("📂 Import Excel Sewa Mobil dan Genset 2026 (.xlsx)", expanded=df_sw_cloud.empty):
+            cs1, cs2 = st.columns([2.2, 1.2])
+            up_sw = cs1.file_uploader("Upload Excel Sewa Mobil & Genset:", type=["xlsx"], key="sd_up_sewa")
+            loc_sw_path = _find_first_existing(["Sewa Mobil dan Genset 2026 (1).xlsx"], "*Sewa Mobil*.xlsx")
+            use_loc_sw = cs2.button("⚡ Muat dari File Lokal Server", use_container_width=True, disabled=(loc_sw_path is None), key="sd_btn_loc_sw")
+
+            src_sw = up_sw if up_sw is not None else (loc_sw_path if use_loc_sw else None)
+            if src_sw is not None:
+                try:
+                    with st.spinner("Membaca seluruh tab bulanan Sewa Mobil & Genset..."):
+                        df_sw_new, df_sw_res = sidavid_parse_sewa_mobil_genset(src_sw)
+                    st.session_state["sd_sw_preview"] = df_sw_new
+                    st.session_state["sd_sw_resume"] = df_sw_res
+                    st.success(f"✅ Terbaca **{len(df_sw_new)} baris detail vendor/unit** lintas {df_sw_new['Periode'].nunique()} bulan!")
+                except Exception as e_sw:
+                    st.error(f"Gagal membaca file Sewa: {e_sw}")
+
+            if "sd_sw_preview" in st.session_state and not st.session_state["sd_sw_preview"].empty:
+                df_sp = st.session_state["sd_sw_preview"]
+                if st.button("💾 SIMPAN DATA SEWA KE CLOUD (`SiDAVID_Sewa_Unit`)", type="primary", use_container_width=True, key="sd_save_sw_cloud"):
+                    if gsheet_overwrite_ws("SiDAVID_Sewa_Unit", df_sp):
+                        st.session_state.pop("sd_sw_preview", None)
+                        st.success(f"✅ {len(df_sp)} baris Sewa Mobil & Genset tersimpan ke Google Sheets!")
+                        st.rerun()
+                    else:
+                        st.error("⚠️ Gagal menyimpan ke Google Sheets.")
+
+        df_sw_show = st.session_state.get("sd_sw_preview", df_sw_cloud)
+        if df_sw_show is not None and not df_sw_show.empty:
+            df_sn = df_sw_show.copy()
+            for cn in ("Unit", "Harga_Satuan", "Total_Sewa"):
+                df_sn[cn] = pd.to_numeric(df_sn[cn], errors="coerce").fillna(0.0)
+
+            per_list = sorted(df_sn["Periode"].astype(str).unique().tolist())
+            fs1, fs2, fs3 = st.columns([1.2, 1.3, 1.3])
+            pick_p_sw = fs1.selectbox("📅 Pilih Bulan:", ["Semua Bulan"] + per_list, index=len(per_list), key="sd_sw_fper")
+            pick_n_sw = fs2.selectbox("📍 Filter NOP:", ["Semua NOP"] + SIDAVID_5_NOPS, key="sd_sw_fnop")
+            pick_k_sw = fs3.selectbox("🔧 Kategori Unit:", ["Semua", "Mobil", "Genset"], key="sd_sw_fkat")
+
+            df_sf = df_sn.copy()
+            if pick_p_sw != "Semua Bulan": df_sf = df_sf[df_sf["Periode"] == pick_p_sw]
+            if pick_n_sw != "Semua NOP": df_sf = df_sf[df_sf["NOP"] == pick_n_sw]
+            if pick_k_sw != "Semua": df_sf = df_sf[df_sf["Kategori_Unit"] == pick_k_sw]
+
+            tot_mob = float(df_sf[df_sf["Kategori_Unit"] == "Mobil"]["Total_Sewa"].sum())
+            tot_gen = float(df_sf[df_sf["Kategori_Unit"] == "Genset"]["Total_Sewa"].sum())
+            ks1, ks2, ks3, ks4 = st.columns(4)
+            ks1.metric("Total Tanggungan Sewa", sv_rp(df_sf["Total_Sewa"].sum()))
+            ks2.metric("🚗 Sewa Mobil", sv_rp(tot_mob))
+            ks3.metric("⚡ Sewa Genset", sv_rp(tot_gen))
+            ks4.metric("Total Unit Aktif", f"{int(df_sf['Unit'].sum())} Unit")
+
+            c_gsw1, c_gsw2 = st.columns(2)
+            with c_gsw1:
+                st.markdown("##### 📈 Tren Bulanan Sewa (Mobil vs Genset)")
+                piv_m = df_sn.pivot_table(index="Periode", columns="Kategori_Unit", values="Total_Sewa", aggfunc="sum", fill_value=0)
+                ui_bar_chart(piv_m, color=["#2563EB", "#F59E0B", "#10B981"])
+            with c_gsw2:
+                st.markdown(f"##### 📍 Sebaran Sewa per Cluster ({pick_p_sw})")
+                grp_cl = df_sf.groupby("Cluster")["Total_Sewa"].sum().sort_values(ascending=False).to_frame("Total Sewa (Rp)")
+                ui_bar_chart(grp_cl, color="#7C3AED", horizontal=True)
+
+            st.markdown("##### 🗂️ Rincian Sewa per Vendor & Cluster")
+            st.dataframe(df_sf.sort_values(["Periode", "NOP", "Cluster", "Vendor"], ascending=[False, True, True, True]), use_container_width=True, hide_index=True)
+
+    # =====================================================================
+    # TAB 8: OPERATIONAL (OPS JULI-OKT) + KOMPARASI MBP RH VS TAGIHAN
+    # =====================================================================
+    elif sd_nav == "⛽ 8. Ops & Komparasi MBP RH":
+        st.markdown("### ⛽ Biaya Operational (`Ops Juli-Okt`) & Komparasi Tiket MBP RH vs Tagihan")
+        st.info("💡 Menarik data pengeluaran operasional dari sheet **`Ops Juli-Okt`** dan menyandingkannya dengan data tiket **`Backup` MBP (RH & Liter)** untuk membandingkan **Total Biaya Aktual BBM Genset** terhadap **Estimasi/Realisasi Penagihan BBM Backup**.")
+
+        df_ops_c, _ = gsheet_read_df("SiDAVID_Ops_Biaya", COLS_SD_OPS)
+        df_mbp_c, _ = gsheet_read_df("SiDAVID_MBP_Backup", COLS_SD_MBP)
+
+        c_up1, c_up2 = st.columns(2)
+        with c_up1:
+            with st.expander("📂 1. Import Operational Excel (`Ops Juli-Okt`)", expanded=df_ops_c.empty):
+                up_ops = st.file_uploader("Upload Excel Rekap Ops (ambil sheet `Ops Juli-Okt`):", type=["xlsx"], key="sd_up_ops")
+                sh_ops_in = st.text_input("Nama Sheet Ops:", value="Ops Juli-Okt", key="sd_sh_ops_nm")
+                loc_ops_p = _find_first_existing(["26_REKAP_OPS_NOP PBUN 2026 (Update 271126)(AutoRecovered).xlsx"], "*REKAP_OPS*.xlsx")
+                use_loc_ops = st.button("⚡ Muat Ops Juli-Okt Lokal Server", use_container_width=True, disabled=(loc_ops_p is None), key="sd_btn_loc_ops")
+                src_ops = up_ops if up_ops is not None else (loc_ops_p if use_loc_ops else None)
+                if src_ops is not None:
+                    try:
+                        with st.spinner("Membaca sheet Operational..."):
+                            df_ops_new, used_sh = sidavid_parse_ops_excel(src_ops, sheet_name=sh_ops_in.strip() or "Ops Juli-Okt")
+                        st.session_state["sd_ops_preview"] = df_ops_new
+                        st.success(f"✅ Sheet `{used_sh}`: **{len(df_ops_new)} baris** | Total: **{sv_rp(df_ops_new['Total_Biaya'].sum())}**.")
+                    except Exception as e_op:
+                        st.error(f"Gagal membaca Ops: {e_op}")
+                if "sd_ops_preview" in st.session_state and not st.session_state["sd_ops_preview"].empty:
+                    if st.button("💾 SIMPAN OPS KE CLOUD (`SiDAVID_Ops_Biaya`)", type="primary", use_container_width=True, key="sd_save_ops_c"):
+                        if gsheet_overwrite_ws("SiDAVID_Ops_Biaya", st.session_state["sd_ops_preview"]):
+                            st.session_state.pop("sd_ops_preview", None)
+                            st.success("✅ Data Operational berhasil disimpan ke Cloud!")
+                            st.rerun()
+
+        with c_up2:
+            with st.expander("📂 2. Import Data Backup PIC MBP (Tiket RH)", expanded=df_mbp_c.empty):
+                up_mbp = st.file_uploader("Upload Excel Data Backup PIC MBP (sheet `RAW`):", type=["xlsx"], key="sd_up_mbp")
+                loc_mbp_p = _find_first_existing(["01. Data Backup PIC MBP Pangakaln Bun Jul-Nov 26.xlsx"], "*Data Backup PIC MBP*.xlsx")
+                use_loc_mbp = st.button("⚡ Muat Data Backup MBP Lokal Server (Jul–Nov)", use_container_width=True, disabled=(loc_mbp_p is None), key="sd_btn_loc_mbp")
+                src_mbp = up_mbp if up_mbp is not None else (loc_mbp_p if use_loc_mbp else None)
+                if src_mbp is not None:
+                    try:
+                        with st.spinner("Memindai tiket Backup & RH dari sheet RAW (otomatis abaikan #REF!)..."):
+                            df_mbp_new = sidavid_parse_mbp_tickets(src_mbp)
+                        st.session_state["sd_mbp_preview"] = df_mbp_new
+                        st.success(f"✅ Terbaca **{len(df_mbp_new)} tiket Backup** | Total RH Final: **{df_mbp_new['RH_Final_Jam'].sum():,.1f} jam**.")
+                    except Exception as e_mb:
+                        st.error(f"Gagal membaca Data MBP: {e_mb}")
+                if "sd_mbp_preview" in st.session_state and not st.session_state["sd_mbp_preview"].empty:
+                    if st.button("💾 SIMPAN TIKET MBP KE CLOUD (`SiDAVID_MBP_Backup`)", type="primary", use_container_width=True, key="sd_save_mbp_c"):
+                        if gsheet_overwrite_ws("SiDAVID_MBP_Backup", st.session_state["sd_mbp_preview"]):
+                            st.session_state.pop("sd_mbp_preview", None)
+                            st.success("✅ Data Tiket MBP berhasil disimpan ke Cloud!")
+                            st.rerun()
+
+        df_ops_v = st.session_state.get("sd_ops_preview", df_ops_c)
+        df_mbp_v = st.session_state.get("sd_mbp_preview", df_mbp_c)
+
+        st.markdown("#### ⚖️ Parameter Tarif Penagihan BBM Backup (Komparasi Biaya Aktual vs Nilai Ditagih)")
+        ct1, ct2, ct3 = st.columns(3)
+        mode_tagih = ct1.selectbox("Basis Perhitungan Tagihan:", ["Tarif per Liter (Liter RH × Rp/L)", "Tarif per Jam RH (RH Final × Rp/Jam)"], key="sd_mbp_mode_t")
+        tarif_liter = ct2.number_input("Tarif Tagih per Liter BBM (Rp/L):", min_value=0.0, value=20000.0, step=500.0, format="%.0f", key="sd_mbp_trf_l")
+        tarif_jam = ct3.number_input("Tarif Tagih per Jam RH (Rp/Jam):", min_value=0.0, value=52000.0, step=1000.0, format="%.0f", key="sd_mbp_trf_j")
+
+        ops_df = df_ops_v.copy() if (df_ops_v is not None and not df_ops_v.empty) else pd.DataFrame(columns=COLS_SD_OPS)
+        mbp_df = df_mbp_v.copy() if (df_mbp_v is not None and not df_mbp_v.empty) else pd.DataFrame(columns=COLS_SD_MBP)
+        for c in ("Qty_Liter", "Harga_Satuan", "Total_Biaya"):
+            if c in ops_df.columns: ops_df[c] = pd.to_numeric(ops_df[c], errors="coerce").fillna(0.0)
+        for c in ("RH_Time_Jam", "RH_HM_Jam", "RH_Final_Jam", "Liter_Est"):
+            if c in mbp_df.columns: mbp_df[c] = pd.to_numeric(mbp_df[c], errors="coerce").fillna(0.0)
+
+        all_pers = sorted(list(set(ops_df["Periode"].astype(str).tolist() + mbp_df["Periode"].astype(str).tolist())))
+        cmp_rows = []
+        for pm in all_pers:
+            if not pm or pm == "-": continue
+            o_sub = ops_df[ops_df["Periode"] == pm]
+            o_gen = o_sub[o_sub["Kategori_Group"] == "BBM Genset"]
+            m_sub = mbp_df[mbp_df["Periode"] == pm]
+
+            biaya_ops_tot = float(o_sub["Total_Biaya"].sum())
+            biaya_gen = float(o_gen["Total_Biaya"].sum())
+            liter_ops_gen = float(o_gen["Qty_Liter"].sum())
+            tiket_cnt = len(m_sub)
+            rh_tot = float(m_sub["RH_Final_Jam"].sum())
+            lit_rh = float(m_sub["Liter_Est"].sum())
+            est_tagih = (lit_rh * tarif_liter) if "Liter" in mode_tagih else (rh_tot * tarif_jam)
+            selisih = est_tagih - biaya_gen
+
+            cmp_rows.append({
+                "Periode": pm,
+                "Tiket_Backup_MBP": tiket_cnt,
+                "Total_RH_Jam": round(rh_tot, 1),
+                "Est_Liter_RH": round(lit_rh, 1),
+                "Liter_Aktual_Ops": round(liter_ops_gen, 1),
+                "Biaya_BBM_Genset_Ops": round(biaya_gen, 2),
+                "Total_Biaya_Ops_All": round(biaya_ops_tot, 2),
+                "Nilai_Ditagih_BBM": round(est_tagih, 2),
+                "Selisih_Tagih_vs_Genset": round(selisih, 2)
+            })
+        df_cmp = pd.DataFrame(cmp_rows)
+        st.session_state["sd_mbp_cmp_last"] = df_cmp
+
+        if not df_cmp.empty:
+            km1, km2, km3, km4, km5 = st.columns(5)
+            km1.metric("Total Tiket Backup", f"{int(df_cmp['Tiket_Backup_MBP'].sum())} Tiket")
+            km2.metric("Total RH Genset", f"{df_cmp['Total_RH_Jam'].sum():,.1f} Jam")
+            km3.metric("Total Biaya BBM Genset", sv_rp(df_cmp["Biaya_BBM_Genset_Ops"].sum()))
+            km4.metric("Total Nilai Ditagih", sv_rp(df_cmp["Nilai_Ditagih_BBM"].sum()))
+            sel_tot = float(df_cmp["Selisih_Tagih_vs_Genset"].sum())
+            km5.metric("Selisih (Ditagih - Genset)", sv_rp(sel_tot), delta="Surplus" if sel_tot >= 0 else "Defisit")
+
+            st.markdown("##### 📊 Komparasi Bulanan: Biaya BBM Genset Aktual vs Nilai Ditagih")
+            st.dataframe(
+                df_cmp.style.format({
+                    "Biaya_BBM_Genset_Ops": "Rp {:,.0f}", "Total_Biaya_Ops_All": "Rp {:,.0f}",
+                    "Nilai_Ditagih_BBM": "Rp {:,.0f}", "Selisih_Tagih_vs_Genset": "Rp {:,.0f}"
+                }),
+                use_container_width=True, hide_index=True
+            )
+            ui_bar_chart(
+                df_cmp.set_index("Periode")[["Biaya_BBM_Genset_Ops", "Nilai_Ditagih_BBM"]].rename(
+                    columns={"Biaya_BBM_Genset_Ops": "Biaya BBM Genset (Ops)", "Nilai_Ditagih_BBM": "Estimasi Ditagih (RH)"}
+                ),
+                color=["#E11D48", "#10B981"]
+            )
+
+        if not ops_df.empty:
+            st.markdown("##### 🧾 Rincian Biaya Operational per Kategori (`Ops Juli-Okt`)")
+            grp_kat = ops_df.groupby("Kategori_Group").agg(Transaksi=("Total_Biaya", "count"), Total_Liter=("Qty_Liter", "sum"), Total_Biaya=("Total_Biaya", "sum")).sort_values("Total_Biaya", ascending=False).reset_index()
+            st.dataframe(grp_kat.style.format({"Total_Biaya": "Rp {:,.0f}", "Total_Liter": "{:,.1f}"}), use_container_width=True, hide_index=True)
+
+    # =====================================================================
+    # TAB 9: P&L KONSOLIDASI 5 NOP (SERVICE MOBIL, GAJI SDM, BBM BACKUP & PO FME)
+    # =====================================================================
+    elif sd_nav == "💰 9. P&L (Service, Gaji, BBM & PO FME)":
+        st.markdown("### 💰 Konsolidasi P&L per 5 NOP — Service Mobil, Gaji SDM, Pendapatan BBM Backup & PO FME Resource Base")
+        st.info("💡 Gabungan otomatis seluruh komponen biaya (**Depresiasi Aset + Prepaid Others + Sewa Mobil/Genset + Operational + Service Mobil + Gaji SDM**) dibandingkan dengan **Pendapatan Penagihan BBM Backup + PO FME Resource Base** per NOP.")
+
+        df_ex_cloud, _ = gsheet_read_df("SiDAVID_Fin_Extra_PNL", COLS_SD_EXTRA_PNL)
+
+        with st.expander("➕ Input Biaya Tambahan (Service Mobil / Gaji SDM) & Pendapatan (BBM Backup / PO FME)", expanded=df_ex_cloud.empty):
+            with st.form("sd_fin_extra_form", clear_on_submit=True):
+                fe1, fe2, fe3 = st.columns(3)
+                in_per_ex = fe1.selectbox("📅 Periode Bulan:", SIDAVID_FIN_BULAN_OPTS, index=9, key="sd_ex_per")
+                in_nop_ex = fe2.selectbox("📍 NOP / Alokasi:", SIDAVID_5_NOPS + ["Regional Kalimantan"], key="sd_ex_nop")
+                in_tp_ex = fe3.selectbox("🏷️ Jenis Pos Keuangan:", SIDAVID_EXTRA_TIPE_OPTS, key="sd_ex_tp")
+
+                fe4, fe5, fe6 = st.columns([1.2, 1.8, 1.2])
+                in_cl_ex = fe4.text_input("Cluster (Opsional):", placeholder="Cth: Sampit / Ketapang / Kota", key="sd_ex_cl")
+                in_des_ex = fe5.text_input("📝 Deskripsi / No. PO / Keterangan *:", placeholder="Cth: PO FME Resource Base Okt 2026 / Gaji Tim FME / Service Hilux", key="sd_ex_des")
+                in_nom_ex = fe6.number_input("💰 Nominal (Rp) *:", min_value=0.0, value=0.0, step=100000.0, format="%.0f", key="sd_ex_nom")
+
+                if st.form_submit_button("💾 SIMPAN POS KEUANGAN KE CLOUD (`SiDAVID_Fin_Extra_PNL`)", type="primary", use_container_width=True):
+                    if not in_des_ex.strip() or in_nom_ex <= 0:
+                        st.error("⚠️ Deskripsi dan Nominal (> 0) wajib diisi!")
+                    else:
+                        new_ex = {
+                            "Record_ID": f"FIN-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}-{_pysecrets.token_hex(2)}",
+                            "Periode": in_per_ex,
+                            "NOP": in_nop_ex,
+                            "Cluster": in_cl_ex.strip() or in_nop_ex,
+                            "Tipe_Pos": in_tp_ex,
+                            "Kategori": "Pendapatan" if in_tp_ex.startswith("Pendapatan") else "Beban",
+                            "Deskripsi": in_des_ex.strip(),
+                            "Nominal_Rp": str(round(in_nom_ex, 2)),
+                            "PIC_Input": st.session_state.get("role") or "Office",
+                            "Updated_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        }
+                        if gsheet_append_row("SiDAVID_Fin_Extra_PNL", COLS_SD_EXTRA_PNL, new_ex):
+                            st.success(f"✅ {in_tp_ex} ({in_nop_ex} · {sv_rp(in_nom_ex)}) berhasil disimpan!")
+                            st.rerun()
+                        else:
+                            st.error("⚠️ Gagal menyimpan ke Google Sheets.")
+
+        df_as_c, _ = gsheet_read_df("SiDAVID_Aset_Depresiasi", COLS_SD_ASET)
+        df_pr_c, _ = gsheet_read_df("SiDAVID_Prepaid_Others", COLS_SD_PREPAID)
+        df_sw_c, _ = gsheet_read_df("SiDAVID_Sewa_Unit", COLS_SD_SEWA)
+        df_op_c, _ = gsheet_read_df("SiDAVID_Ops_Biaya", COLS_SD_OPS)
+
+        df_as_u = st.session_state.get("sd_as_preview", df_as_c)
+        df_pr_u = st.session_state.get("sd_pr_preview", df_pr_c)
+        df_sw_u = st.session_state.get("sd_sw_preview", df_sw_c)
+        df_op_u = st.session_state.get("sd_ops_preview", df_op_c)
+
+        cpnl1, cpnl2 = st.columns([1.4, 2.6])
+        pick_per_pnl = cpnl1.selectbox("📅 Periode P&L:", ["Semua Periode"] + SIDAVID_FIN_BULAN_OPTS, index=10, key="sd_pnl_per")
+        cpnl2.caption("💡 Data Depresiasi & Prepaid otomatis membagi porsi **Regional Kalimantan** secara merata ke 5 NOP (Pontianak, Palangkaraya, Pangkalan Bun, Tarakan, Banjarmasin).")
+
+        df_pnl = sidavid_build_pnl_5nop(df_as_u, df_pr_u, df_sw_u, df_op_u, df_ex_cloud, periode_filter=pick_per_pnl)
+
+        tot_rev_p = float(df_pnl["Total_Pendapatan"].sum())
+        tot_cost_p = float(df_pnl["Total_Biaya"].sum())
+        net_p = tot_rev_p - tot_cost_p
+        m_pct_p = (net_p / tot_rev_p * 100.0) if tot_rev_p > 0 else 0.0
+
+        kp1, kp2, kp3, kp4 = st.columns(4)
+        kp1.metric("💰 Total Pendapatan (5 NOP)", sv_rp(tot_rev_p))
+        kp2.metric("📉 Total Beban & Cost (5 NOP)", sv_rp(tot_cost_p))
+        kp3.metric("📊 Net Margin (Laba / Rugi)", sv_rp(net_p), delta=f"{m_pct_p:.1f}%" if tot_rev_p > 0 else "Isi Pendapatan PO/BBM")
+        kp4.metric("🏢 Beban Tetap (Depr+Prep+Sewa)", sv_rp(df_pnl["Depresiasi_Aset"].sum() + df_pnl["Prepaid_Others"].sum() + df_pnl["Sewa_Mobil_Genset"].sum()))
+
+        st.markdown(f"#### 📑 Laporan P&L Konsolidasi 5 NOP ({pick_per_pnl})")
+        fmt_pnl = {c: "Rp {:,.0f}" for c in df_pnl.columns if c not in ("NOP", "Margin_%")}
+        fmt_pnl["Margin_%"] = "{:.1f}%"
+        st.dataframe(df_pnl.style.format(fmt_pnl), use_container_width=True, hide_index=True)
+
+        ui_bar_chart(
+            df_pnl.set_index("NOP")[["Total_Pendapatan", "Total_Biaya"]].rename(
+                columns={"Total_Pendapatan": "Total Pendapatan", "Total_Biaya": "Total Biaya"}
+            ),
+            color=["#10B981", "#EF4444"], horizontal=True
+        )
+
+        if not df_ex_cloud.empty:
+            st.markdown("#### 🗂️ Daftar Input Service Mobil, Gaji SDM, BBM Backup & PO FME")
+            ed_ex = st.data_editor(
+                df_ex_cloud, use_container_width=True, hide_index=True, num_rows="dynamic",
+                column_config={
+                    "Periode": st.column_config.SelectboxColumn("Periode", options=SIDAVID_FIN_BULAN_OPTS),
+                    "NOP": st.column_config.SelectboxColumn("NOP", options=SIDAVID_5_NOPS + ["Regional Kalimantan"]),
+                    "Tipe_Pos": st.column_config.SelectboxColumn("Tipe Pos", options=SIDAVID_EXTRA_TIPE_OPTS),
+                    "Nominal_Rp": st.column_config.NumberColumn("Nominal (Rp)", format="%.0f")
+                },
+                key="sd_ed_extra_pnl"
+            )
+            if st.button("💾 Simpan Perubahan Tabel Service / Gaji / PO FME", use_container_width=True, key="sd_btn_upd_ex"):
+                if gsheet_overwrite_ws("SiDAVID_Fin_Extra_PNL", ed_ex):
+                    st.success("✅ Perubahan berhasil disimpan ke Cloud!")
+                    st.rerun()
+
+        df_pr_alloc_exp = sidavid_allocate_prepaid_5nop(df_pr_u) if (df_pr_u is not None and not df_pr_u.empty) else None
+        st.download_button(
+            "📥 Download Laporan Lengkap Keuangan & P&L SiDAVID (.xlsx)",
+            data=sidavid_build_finance_excel(df_pnl, df_as_u, df_pr_alloc_exp, df_sw_u, st.session_state.get("sd_mbp_cmp_last")),
+            file_name=f"SiDAVID_Finance_PnL_5NOP_{pick_per_pnl}_{datetime.date.today()}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary", use_container_width=True, key="sd_btn_dl_pnl_xl"
+        )
 
 # =========================================================================
 # MENU 14: FORM & PETA HARD AKSES (PANGKALAN BUN & PALANGKARAYA -> SHEET 'Site Hard Akses')
