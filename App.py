@@ -3056,22 +3056,27 @@ MBP_MOVE_STATUS_OPTS = [
 ]
 
 SIHD_KLARIFIKASI_OPTS = [
-    "✅ Bisa Backup (OTW / On-Site)",
+    "✅ Bisa Backup (Dispatch / On-Site)",
     "🏁 Selesai Backup (Clear / UP)",
     "⏳ Antri Backup (PIC di Site Lain)",
     "❌ Tidak Bisa Backup",
-    "🔀 Dialihkan — Backup Luar Terdampak",
+    "🚫 Bukan Ranah MBP (Transmisi/Hardware/SPS)",
+    "⭐ By Request Customer (Luar Terdampak)",
     "🟢 PLN Normal (Tidak Perlu Backup)"
 ]
 
 SIHD_REASON_OPTS = [
     "Normal Backup",
+    "Down Transmisi / Transport (Bukan Power)",
+    "Down Hardware / RBS / Inverter (Bukan Power)",
+    "Solar Cell / SPS Problem (Bukan Genset MBP)",
+    "Izin Warga / Portal / Corporate Problem",
     "Kendala Akses / Jalan Rusak / Lumpur",
     "Banjir / Akses Sungai (Klotok/Perahu)",
-    "Izin Warga / Portal / Corporate",
-    "PIC Diminta Backup Site Luar Terdampak (Prioritas)",
-    "PIC Sedang Backup Site Lain (Antri)",
+    "PIC Dialihkan — By Request Customer (Luar Terdampak)",
+    "PIC Sedang Backup Site Lain (Antri / Prioritas)",
     "Kendala Unit Genset / Mobil MBP",
+    "Actual UP / Waiting Synchronize",
     "Cuaca Ekstrem / Malam Hari / Keamanan",
     "PLN Sudah Nyala Sebelum Tim Tiba",
     "Lainnya"
@@ -3079,7 +3084,8 @@ SIHD_REASON_OPTS = [
 
 SIHD_PENUGASAN_OPTS = [
     "📍 Terdampak Area PIC",
-    "🔀 Backup Luar Terdampak (Lintas Area)"
+    "⭐ By Request Customer (Luar Terdampak)",
+    "🔀 Bantuan Lintas Area / NOP"
 ]
 
 POSKO_CLUSTER_COORDS = {
@@ -3585,7 +3591,7 @@ def sihd_get_pic_current_origin(df_track, pic_name, tanggal_event, mbp_info_map)
             for _, rw in sub.iterrows():
                 kl = _clean_cell_str(rw.get("Status_Klarifikasi_HD")).lower()
                 mv = _clean_cell_str(rw.get("Status_Pergerakan")).lower()
-                if "tidak bisa" in kl or "pln normal" in kl or "batal" in mv:
+                if "tidak bisa" in kl or "bukan ranah" in kl or "pln normal" in kl or "batal" in mv:
                     continue
                 if "antri" in kl:
                     continue
@@ -4520,6 +4526,8 @@ def sihd_compare_snapshots_vs_tracking(snap_prev, snap_curr, df_tracking, tangga
         rsn = _clean_cell_str(rt.get("Reason_HD")) or "-"
         km = _clean_cell_str(rt.get("Est_Jalan_km")) or "-"
         tid = _clean_cell_str(rt.get("Track_ID"))
+        if "bukan ranah" in kl_l:
+            return "NON_POWER", "🚫 Bukan Ranah MBP", pic, mv, rsn, km, tid
         if "tidak bisa" in kl_l or "batal" in mv_l:
             return "NO_BACKUP", "❌ Tidak Bisa Backup", pic, mv, rsn, km, tid
         if "antri" in kl_l:
@@ -4543,7 +4551,7 @@ def sihd_compare_snapshots_vs_tracking(snap_prev, snap_curr, df_tracking, tangga
                 penyebab_lbl = "⚡ UP via Backup MBP"
                 detail_tr = f"PIC: {pic_t} · {mv_t} · {km_t} km"
                 need_close = not any(k in mv_t.lower() for k in ("selesai", "clear"))
-            elif t_code in ("NO_BACKUP", "QUEUE"):
+            elif t_code in ("NO_BACKUP", "NON_POWER", "QUEUE"):
                 penyebab_code = "UP_SENDIRI"
                 penyebab_lbl = "🔌 UP Sendiri (PLN Nyala — Sempat Terkendala/Antri)"
                 detail_tr = f"Di Tracking: {pic_t} ({rsn_t})"
@@ -4749,6 +4757,278 @@ def render_sihd_simple_compare_table(df_rows, mode="UP"):
         )
 
 # -------------------------------------------------------------------------
+# 👥 ENGINE COMPACT PER-PIC COMMAND MATRIX & AUTO-DIAGNOSA RCA (PROTECT TIM MBP)
+# -------------------------------------------------------------------------
+def sihd_auto_diagnose_site_rca(rca_str="", remarks_str="", alarm_str=""):
+    """Mendeteksi otomatis alasan teknis site down agar jelas mana ranah MBP (Power) dan mana BUKAN ranah MBP (Transmisi/Hardware/SPS/Corporate)."""
+    rca_l = str(rca_str or "").strip().lower()
+    rem_l = str(remarks_str or "").strip().lower()
+    alm_l = str(alarm_str or "").strip().lower()
+    comb = f"{rca_l} {rem_l} {alm_l}"
+
+    if "actual up" in rem_l or "waiting synchronize" in rem_l or "sudah oa" in rem_l:
+        return {
+            "bucket": "ACTUAL_UP", "is_mbp_scope": False, "short_tag": "🟢 Actual UP (Sync)",
+            "suggest_kl": "🟢 PLN Normal (Tidak Perlu Backup)",
+            "suggest_rsn": "Actual UP / Waiting Synchronize"
+        }
+    if "transport" in rca_l or any(k in rem_l for k in ("transmisi", "tif ", "tif/", "fo cut", "fiber", "mw ", "microwave", "telkomsat")):
+        return {
+            "bucket": "NON_POWER_TRANS", "is_mbp_scope": False, "short_tag": "📡 Down Transmisi",
+            "suggest_kl": "🚫 Bukan Ranah MBP (Transmisi/Hardware/SPS)",
+            "suggest_rsn": "Down Transmisi / Transport (Bukan Power)"
+        }
+    if any(k in rem_l for k in ("hardware", "rbs", "terbakar", "inverter", "vandalisme", "modul rusak", "recti rusak")):
+        return {
+            "bucket": "NON_POWER_HW", "is_mbp_scope": False, "short_tag": "🔧 Hardware / RBS",
+            "suggest_kl": "🚫 Bukan Ranah MBP (Transmisi/Hardware/SPS)",
+            "suggest_rsn": "Down Hardware / RBS / Inverter (Bukan Power)"
+        }
+    if any(k in rem_l for k in ("solar cell", "sps", "sunlight", "matahari")):
+        return {
+            "bucket": "NON_POWER_SPS", "is_mbp_scope": False, "short_tag": "☀️ Solar Cell / SPS",
+            "suggest_kl": "🚫 Bukan Ranah MBP (Transmisi/Hardware/SPS)",
+            "suggest_rsn": "Solar Cell / SPS Problem (Bukan Genset MBP)"
+        }
+    if any(k in rem_l for k in ("corporate", "izin", "portal", "warga")):
+        return {
+            "bucket": "ACCESS_CORP", "is_mbp_scope": False, "short_tag": "🏢 Corporate / Izin",
+            "suggest_kl": "❌ Tidak Bisa Backup",
+            "suggest_rsn": "Izin Warga / Portal / Corporate Problem"
+        }
+    if any(k in rem_l for k in ("banjir", "nyebrang", "sungai", "klotok", "perahu")):
+        return {
+            "bucket": "ACCESS_FLOOD", "is_mbp_scope": True, "short_tag": "🌊 Akses Banjir",
+            "suggest_kl": "❌ Tidak Bisa Backup",
+            "suggest_rsn": "Banjir / Akses Sungai (Klotok/Perahu)"
+        }
+    if any(k in rem_l for k in ("akses", "jalan rusak", "lumpur", "putus")):
+        return {
+            "bucket": "ACCESS_ROAD", "is_mbp_scope": True, "short_tag": "🚧 Kendala Akses",
+            "suggest_kl": "❌ Tidak Bisa Backup",
+            "suggest_rsn": "Kendala Akses / Jalan Rusak / Lumpur"
+        }
+    if "other" in rca_l and "power" not in rem_l:
+        return {
+            "bucket": "NON_POWER_OTHER", "is_mbp_scope": False, "short_tag": "🔧 Non-Power (Other)",
+            "suggest_kl": "🚫 Bukan Ranah MBP (Transmisi/Hardware/SPS)",
+            "suggest_rsn": "Down Hardware / RBS / Inverter (Bukan Power)"
+        }
+    return {
+        "bucket": "POWER", "is_mbp_scope": True, "short_tag": "⚡ Power (Possible)",
+        "suggest_kl": "✅ Bisa Backup (Dispatch / On-Site)",
+        "suggest_rsn": "Normal Backup"
+    }
+
+def sihd_build_per_pic_matrix(df_curr_cmp, df_tracking, tanggal_event, df_mbp_master, mbp_info_map, nop_filter="5 NOP KUT Kalimantan"):
+    """Membangun tabel ringkas PER PIC PER NOP (1 Baris = 1 PIC MBP/CME) agar tampilan tidak panjang ke bawah,
+    sekaligus memperlihatkan dengan jelas berapa site terdampak, mana yang dibackup, mana By Request Customer,
+    dan alasan teknis setiap site yang tidak dibackup (Transmisi / Hardware / SPS / Corporate / Banjir / Antri)."""
+    pic_groups = {}
+
+    def _ensure_pic(pic_key, nop_hint):
+        if pic_key not in pic_groups:
+            meta = mbp_info_map.get(pic_key.upper(), {}) if not pic_key.startswith("(Tanpa PIC") else {}
+            pic_groups[pic_key] = {
+                "NOP": meta.get("NOP") or nop_hint or "-",
+                "PIC_MBP": meta.get("Nama") or pic_key,
+                "ID_MBP": meta.get("ID_MBP", "-"),
+                "Unit_Genset": meta.get("Genset_Unit", "-"),
+                "Sub_Cluster": meta.get("Sub_Cluster", "-"),
+                "affected_sites": [],
+                "backup_area": [],
+                "by_request": [],
+                "non_power": [],
+                "tidak_bisa": [],
+                "antri": [],
+                "belum_konf": [],
+                "total_km": 0.0,
+            }
+        return pic_groups[pic_key]
+
+    # 1. Kelompokkan semua Site Down dari Snapshot terbaru per PIC
+    if df_curr_cmp is not None and not df_curr_cmp.empty:
+        for _, r in df_curr_cmp.iterrows():
+            pic_tr = _clean_cell_str(r.get("PIC_Tracking"))
+            pic_wb = _clean_cell_str(r.get("PIC_Web_Nama"))
+            nop_row = _clean_cell_str(r.get("NOP")) or "-"
+            pic_use = pic_tr if (pic_tr and pic_tr != "-") else (pic_wb if (pic_wb and pic_wb != "-") else f"(Tanpa PIC — {nop_row})")
+            grp = _ensure_pic(pic_use, nop_row)
+            diag_rca = sihd_auto_diagnose_site_rca(r.get("RCA"), r.get("Remarks_Web"), "")
+            tc = _clean_cell_str(r.get("Track_Code")) or "NONE"
+            sid = _clean_cell_str(r.get("Site_ID"))
+            site_entry = dict(r)
+            site_entry["_diag"] = diag_rca
+            grp["affected_sites"].append(site_entry)
+
+            if tc == "BACKUP":
+                km_v = pd.to_numeric(r.get("Est_Jalan_km"), errors="coerce")
+                if pd.notna(km_v):
+                    grp["total_km"] += float(km_v)
+                mv_short = _clean_cell_str(r.get("Pergerakan_Tracking")).split("—")[0].strip()
+                grp["backup_area"].append(f"{sid} ({mv_short})")
+            elif tc == "NON_POWER":
+                rs = _clean_cell_str(r.get("Reason_Tracking")) or diag_rca["short_tag"]
+                grp["non_power"].append(f"{sid} ({rs})")
+            elif tc == "NO_BACKUP":
+                rs = _clean_cell_str(r.get("Reason_Tracking")) or diag_rca["short_tag"]
+                grp["tidak_bisa"].append(f"{sid} ({rs})")
+            elif tc == "QUEUE":
+                grp["antri"].append(sid)
+            else:
+                # Belum masuk Tracking -> klasifikasikan langsung dari RCA/Remarks web!
+                if not diag_rca["is_mbp_scope"]:
+                    grp["non_power"].append(f"{sid} ({diag_rca['short_tag']})")
+                elif diag_rca["bucket"] in ("ACCESS_FLOOD", "ACCESS_ROAD"):
+                    grp["tidak_bisa"].append(f"{sid} ({diag_rca['short_tag']})")
+                else:
+                    grp["belum_konf"].append(f"{sid} ({r.get('Site_Class','-')[:3]})")
+
+    # 2. Tambahkan log Tracking tanggal ini yang berstatus By Request Customer / Lintas Area atau sudah Clear
+    if df_tracking is not None and not df_tracking.empty:
+        t_day = df_tracking[df_tracking["Tanggal_Event"].astype(str) == str(tanggal_event)].copy()
+        if nop_filter == "5 NOP KUT Kalimantan":
+            t_day = t_day[t_day["NOP"].isin(SIHD_5_NOPS)]
+        elif nop_filter and nop_filter != "Semua NOP (Termasuk Kaltim)":
+            t_day = t_day[t_day["NOP"].astype(str).str.lower() == nop_filter.lower()]
+        for _, rt in t_day.iterrows():
+            pic_t = _clean_cell_str(rt.get("Tim_MBP"))
+            if not pic_t:
+                continue
+            tpg = _clean_cell_str(rt.get("Tipe_Penugasan")).lower()
+            kl = _clean_cell_str(rt.get("Status_Klarifikasi_HD")).lower()
+            sid_t = _clean_cell_str(rt.get("Site_ID"))
+            is_req = ("request" in tpg) or ("luar terdampak" in tpg) or ("lintas" in tpg) or ("request" in kl) or ("luar terdampak" in kl)
+            if is_req:
+                grp = _ensure_pic(pic_t, _clean_cell_str(rt.get("NOP")))
+                km_v = pd.to_numeric(rt.get("Est_Jalan_km"), errors="coerce")
+                mv_short = _clean_cell_str(rt.get("Status_Pergerakan")).split("—")[0].strip()
+                lbl_req = f"{sid_t} ({mv_short}" + (f", {km_v:.0f}km)" if pd.notna(km_v) else ")")
+                if not any(sid_t in x for x in grp["by_request"]):
+                    grp["by_request"].append(lbl_req)
+                    if pd.notna(km_v) and not any(sid_t in x for x in grp["backup_area"]):
+                        grp["total_km"] += float(km_v)
+
+    rows = []
+    for k_pic, g in pic_groups.items():
+        tot_aff = len(g["affected_sites"])
+        cnt_np = len(g["non_power"])
+        cnt_pwr = max(0, tot_aff - cnt_np)
+        rows.append({
+            "NOP": g["NOP"],
+            "PIC_MBP": g["PIC_MBP"],
+            "ID_MBP": g["ID_MBP"],
+            "Unit_Genset": g["Unit_Genset"],
+            "Sub_Cluster": g["Sub_Cluster"],
+            "Total_Terdampak": tot_aff,
+            "Power_Site": cnt_pwr,
+            "Non_Power_Site": cnt_np,
+            "Dibackup_Area": len(g["backup_area"]),
+            "By_Request_Luar": len(g["by_request"]),
+            "Tidak_Bisa_Backup": len(g["tidak_bisa"]),
+            "Antri_Backup": len(g["antri"]),
+            "Belum_Konfirmasi": len(g["belum_konf"]),
+            "List_Dibackup": ", ".join(g["backup_area"]) if g["backup_area"] else "-",
+            "List_By_Request": ", ".join(g["by_request"]) if g["by_request"] else "-",
+            "Alasan_Non_Power": "; ".join(g["non_power"]) if g["non_power"] else "-",
+            "Alasan_Tidak_Bisa": "; ".join(g["tidak_bisa"]) if g["tidak_bisa"] else "-",
+            "List_Antri": ", ".join(g["antri"]) if g["antri"] else "-",
+            "List_Belum_Konf": ", ".join(g["belum_konf"][:8]) + (f" (+{len(g['belum_konf'])-8} lagi)" if len(g["belum_konf"]) > 8 else "") if g["belum_konf"] else "-",
+            "Total_KM": round(g["total_km"], 1),
+            "_sites": g["affected_sites"],
+        })
+    df_mat = pd.DataFrame(rows)
+    if not df_mat.empty:
+        df_mat["_unassigned"] = df_mat["PIC_MBP"].str.startswith("(Tanpa PIC").astype(int)
+        df_mat = df_mat.sort_values(by=["_unassigned", "NOP", "Total_Terdampak", "By_Request_Luar"], ascending=[True, True, False, False]).drop(columns=["_unassigned"]).reset_index(drop=True)
+    return df_mat
+
+def render_sihd_per_pic_board_html(df_mat):
+    """Tabel Ringkas Command Board PER PIC (1 Baris = 1 PIC, anti panjang ke bawah) dengan penjelasan transparan kenapa site tidak dibackup (Transmisi/Hardware/SPS/Akses/Request Customer)."""
+    if df_mat is None or df_mat.empty:
+        return "<div style='padding:18px;text-align:center;border-radius:14px;border:1px dashed var(--ux-line);color:var(--ux-muted);'>Belum ada site down atau aktivitas PIC pada filter ini.</div>"
+
+    css = """
+    <style>
+    .pm-wrap{width:100%;margin:8px 0 14px;border-radius:16px;overflow:hidden;border:1px solid var(--ux-line);background:var(--ux-card);box-shadow:var(--ux-shadow)}
+    .pm-tbl{width:100%;border-collapse:collapse;table-layout:fixed;font-size:.80rem;line-height:1.42;color:var(--ux-ink)}
+    .pm-tbl th{background:linear-gradient(135deg,#091224,#1e3a5f);color:#f8fafc;font-weight:800;font-size:.69rem;text-transform:uppercase;letter-spacing:.04em;padding:9px 8px;text-align:left;border-bottom:2px solid #38bdf8}
+    .pm-tbl td{padding:8px;border-bottom:1px solid var(--ux-line);vertical-align:top;word-wrap:break-word;overflow-wrap:anywhere}
+    .pm-tbl tr:last-child td{border-bottom:0}
+    .pm-tbl tbody tr:hover{background:var(--ux-card2)}
+    .pm-pill{display:inline-block;padding:2px 7px;border-radius:99px;font-size:.68rem;font-weight:800;color:#fff;white-space:nowrap;margin:0 3px 3px 0}
+    .pp-bkp{background:#059669} .pp-req{background:#7c3aed} .pp-np{background:#0284c7} .pp-no{background:#dc2626} .pp-wait{background:#d97706} .pp-pwr{background:#334155}
+    .pm-sub{display:block;font-size:.71rem;color:var(--ux-muted);margin-top:2px}
+    .pm-r-act{background:rgba(16,185,129,.06)} .pm-r-req{background:rgba(124,58,237,.07)} .pm-r-warn{background:rgba(245,158,11,.06)}
+    @media (max-width:860px){
+        .pm-tbl thead{display:none}
+        .pm-tbl,.pm-tbl tbody,.pm-tbl tr,.pm-tbl td{display:block;width:100% !important}
+        .pm-tbl tbody tr{margin:10px;border:1px solid var(--ux-line);border-radius:12px;padding:6px 8px;background:var(--ux-card)}
+        .pm-tbl tbody td{border-bottom:1px dashed var(--ux-line);padding:6px 4px}
+        .pm-tbl tbody td:last-child{border-bottom:0}
+        .pm-tbl tbody td::before{content:attr(data-lbl);display:block;font-size:.67rem;font-weight:800;text-transform:uppercase;color:var(--ux-muted)}
+    }
+    </style>
+    """
+    rows_h = []
+    for i, (_, r) in enumerate(df_mat.iterrows(), 1):
+        r_cls = "pm-r-req" if r["By_Request_Luar"] > 0 else ("pm-r-act" if r["Dibackup_Area"] > 0 else ("pm-r-warn" if r["Belum_Konfirmasi"] > 0 else ""))
+        # Kolom Terdampak (Power vs Non-Power)
+        terd_html = f'<b style="font-size:.92rem;">{int(r["Total_Terdampak"])} Site</b><br>'
+        if r["Power_Site"] > 0:
+            terd_html += f'<span class="pm-pill pp-pwr">⚡ {int(r["Power_Site"])} Power</span>'
+        if r["Non_Power_Site"] > 0:
+            terd_html += f'<span class="pm-pill pp-np">📡 {int(r["Non_Power_Site"])} Non-Power</span>'
+
+        # Kolom Dispatch Backup & By Request Customer
+        bkp_parts = []
+        if r["Dibackup_Area"] > 0:
+            bkp_parts.append(f'<span class="pm-pill pp-bkp">🚐 {int(r["Dibackup_Area"])} Backup Area</span><span class="pm-sub">{_esc(r["List_Dibackup"])}</span>')
+        if r["By_Request_Luar"] > 0:
+            bkp_parts.append(f'<span class="pm-pill pp-req">⭐ {int(r["By_Request_Luar"])} By Request Cust</span><span class="pm-sub">{_esc(r["List_By_Request"])}</span>')
+        if r["Total_KM"] > 0:
+            bkp_parts.append(f'<span class="pm-sub">🛣️ Est. Tempuh: <b>{r["Total_KM"]} km</b></span>')
+        bkp_html = "".join(bkp_parts) if bkp_parts else '<span class="pm-sub">Belum ada dispatch</span>'
+
+        # Kolom Kenapa Tidak Dibackup (Transmisi / Hardware / SPS / Akses / Antri) — PROTEKSI TIM!
+        why_parts = []
+        if r["Non_Power_Site"] > 0:
+            why_parts.append(f'<span class="pm-pill pp-np">🚫 {int(r["Non_Power_Site"])} Bukan Ranah MBP</span><span class="pm-sub">{_esc(r["Alasan_Non_Power"])}</span>')
+        if r["Tidak_Bisa_Backup"] > 0:
+            why_parts.append(f'<span class="pm-pill pp-no">❌ {int(r["Tidak_Bisa_Backup"])} Tdk Bisa Backup</span><span class="pm-sub">{_esc(r["Alasan_Tidak_Bisa"])}</span>')
+        if r["Antri_Backup"] > 0:
+            why_parts.append(f'<span class="pm-pill pp-wait">⏳ {int(r["Antri_Backup"])} Antri</span><span class="pm-sub">{_esc(r["List_Antri"])}</span>')
+        why_html = "".join(why_parts) if why_parts else '<span class="pm-sub">-</span>'
+
+        # Kolom Sisa Power Belum Konfirmasi
+        sisa_html = f'<span class="pm-pill pp-wait">⚠️ {int(r["Belum_Konfirmasi"])} Perlu Konfirmasi</span><span class="pm-sub">{_esc(r["List_Belum_Konf"])}</span>' if r["Belum_Konfirmasi"] > 0 else '<span class="pm-pill pp-bkp">✓ Semua Jelas</span>'
+
+        rows_h.append(
+            f'<tr class="{r_cls}">'
+            f'<td data-lbl="No" style="text-align:center;font-weight:800;">{i}</td>'
+            f'<td data-lbl="PIC MBP/CME &amp; NOP"><b>{_esc(r["PIC_MBP"])}</b><span class="pm-sub">📍 {_esc(r["NOP"])} · {_esc(r["Sub_Cluster"])}<br>⚡ {_esc(r["ID_MBP"])} ({_esc(r["Unit_Genset"])})</span></td>'
+            f'<td data-lbl="Site Terdampak">{terd_html}</td>'
+            f'<td data-lbl="Backup &amp; Request Customer">{bkp_html}</td>'
+            f'<td data-lbl="Alasan Tidak Dibackup (Proteksi Tim)">{why_html}</td>'
+            f'<td data-lbl="Status Konfirmasi HD">{sisa_html}</td>'
+            f'</tr>'
+        )
+
+    return (
+        css
+        + '<div class="pm-wrap"><table class="pm-tbl"><thead><tr>'
+        + '<th style="width:4%;text-align:center;">No</th>'
+        + '<th style="width:18%;">PIC MBP/CME &amp; NOP</th>'
+        + '<th style="width:13%;">Terdampak Area</th>'
+        + '<th style="width:22%;">Dispatch Backup &amp; Request Cust</th>'
+        + '<th style="width:27%;">Alasan Tidak Dibackup (Transmisi / HW / Akses)</th>'
+        + '<th style="width:16%;">Sisa Perlu Konfirmasi</th>'
+        + '</tr></thead><tbody>'
+        + "".join(rows_h)
+        + '</tbody></table></div>'
+    )
+
+# -------------------------------------------------------------------------
 # 📊 ANALISA REKAP MULTI-BACKUP PER PIC & CAPTURE REPORT KESELURUHAN
 # -------------------------------------------------------------------------
 def sihd_build_pic_summary(df_period, mbp_df=None):
@@ -4793,12 +5073,12 @@ def sihd_build_pic_summary(df_period, mbp_df=None):
             ket = _clean_cell_str(rw.get("Keterangan"))
             tp = _clean_cell_str(rw.get("Tipe_Penugasan"))
             km_v = float(rw["_km"])
-            is_luar = ("luar terdampak" in tp.lower()) or ("luar terdampak" in kl_l) or ("lintas" in tp.lower())
+            is_luar = ("luar terdampak" in tp.lower()) or ("luar terdampak" in kl_l) or ("request" in tp.lower()) or ("request" in kl_l) or ("lintas" in tp.lower())
 
             if not is_luar:
                 terdampak_list.append(sid)
 
-            if "tidak bisa" in kl_l:
+            if "tidak bisa" in kl_l or "bukan ranah" in kl_l:
                 alasan = rs if (rs and rs != "Normal Backup") else (ket or "Kendala lapangan")
                 tidak_bisa_list.append(f"{sid} ({alasan})")
             elif "antri" in kl_l:
@@ -13863,20 +14143,20 @@ elif menu == "🚨 SiHD (Pergerakan Tim)":
     snaps_today = [s for s in snaps_all if s.get("Tanggal_Event") == today_str]
     latest_down_5nop = int(snaps_today[-1].get("Total_Down_5NOP", 0)) if snaps_today else 0
 
-    cnt_mbp_bkp = int(df_today_hd["Status_Klarifikasi_HD"].astype(str).str.lower().str.contains("bisa backup|selesai backup|luar terdampak").sum()) if not df_today_hd.empty else 0
-    cnt_mbp_no = int(df_today_hd["Status_Klarifikasi_HD"].astype(str).str.lower().str.contains("tidak bisa").sum()) if not df_today_hd.empty else 0
-    cnt_mbp_luar = int(df_today_hd["Tipe_Penugasan"].astype(str).str.lower().str.contains("luar terdampak|lintas").sum()) if not df_today_hd.empty else 0
+    cnt_mbp_bkp = int(df_today_hd["Status_Klarifikasi_HD"].astype(str).str.lower().str.contains("bisa backup|selesai backup|request|luar terdampak").sum()) if not df_today_hd.empty else 0
+    cnt_mbp_no = int(df_today_hd["Status_Klarifikasi_HD"].astype(str).str.lower().str.contains("tidak bisa|bukan ranah").sum()) if not df_today_hd.empty else 0
+    cnt_mbp_req = int(df_today_hd["Tipe_Penugasan"].astype(str).str.lower().str.contains("request|luar terdampak|lintas").sum()) if not df_today_hd.empty else 0
 
     ux_hero(
-        "NOC HELPDESK & MBP/CME RADAR · 5 NOP KALIMANTAN",
-        "SiHD — Compare Site Down vs Tracking MBP/CME",
-        f"Master MBP/CME: {len(df_mbp_master)} tim ({mbp_src_lbl}) · Master Site: {len(site_master_all)} site · Bandingkan setiap tarikan Site Down (Update #1 ➔ #2) dengan Tracking MBP untuk tahu mana UP via Backup vs UP Sendiri.",
+        "NOC HELPDESK & MBP/CME COMMAND CENTER · 5 NOP KALIMANTAN",
+        "SiHD — Ringkasan Per PIC, Auto-Tarik Live & Proteksi RCA",
+        f"Master MBP/CME: {len(df_mbp_master)} tim ({mbp_src_lbl}) · Master Site: {len(site_master_all)} site · 1-Klik Tarik data.json ➔ Ringkas Per PIC (Power vs Transmisi/HW) ➔ Dispatch Area / By Request Customer.",
         stats=[
-            (f"{latest_down_5nop}", "🔴 Down Update Terakhir (5 NOP)"),
-            (f"{len(snaps_today)}x", "📸 Tarikan Update Hari Ini"),
-            (f"{cnt_mbp_bkp}", "🚐 Dibackup MBP Hari Ini"),
-            (f"{cnt_mbp_no}", "❌ Tidak Bisa Backup"),
-            (f"{cnt_mbp_luar}", "🔀 Luar Terdampak")
+            (f"{latest_down_5nop}", "🔴 Down Terakhir (5 NOP)"),
+            (f"{len(snaps_today)}x", "📸 Update Hari Ini"),
+            (f"{cnt_mbp_bkp}", "🚐 Dibackup MBP"),
+            (f"{cnt_mbp_no}", "🚫 Tdk Bisa / Non-Power"),
+            (f"{cnt_mbp_req}", "⭐ By Request Cust")
         ]
     )
 
@@ -13884,26 +14164,43 @@ elif menu == "🚨 SiHD (Pergerakan Tim)":
     if _hd_flash:
         st.success(_hd_flash)
 
-    # Bar Ringkas HD Jaga + Shift + Sync
-    ctop1, ctop2, ctop3 = st.columns([1.8, 1.5, 1.0])
-    sihd_hd_default = ctop1.text_input("🎧 Nama HD Jaga Aktif:", value=st.session_state.get("sihd_hd_name_aktif", ""), placeholder="Ketik nama Helpdesk jaga...", key="sihd_hd_name_input")
+    # Bar Ringkas: Nama HD + Shift + 1-KLIK TARIK LIVE data.json + Sync Cloud!
+    ctop1, ctop2, ctop3, ctop4 = st.columns([1.4, 1.3, 1.6, 0.9])
+    sihd_hd_default = ctop1.text_input("🎧 Nama HD Jaga:", value=st.session_state.get("sihd_hd_name_aktif", ""), placeholder="Nama HD...", key="sihd_hd_name_input")
     if sihd_hd_default.strip():
         st.session_state["sihd_hd_name_aktif"] = sihd_hd_default.strip()
     shift_opts = ["Pagi (08:00 - 16:00)", "Siang (16:00 - 00:00)", "Malam (00:00 - 08:00)"]
     sihd_shift_default = ctop2.selectbox("🕒 Shift Aktif:", shift_opts, index=shift_opts.index(sihd_default_shift()), key="sihd_shift_aktif")
     with ctop3:
         st.write("")
-        if st.button("🔄 Sync Cloud", use_container_width=True, key="btn_sihd_sync_now"):
+        if st.button("🔄 1-KLIK TARIK UPDATE LIVE (data.json)", type="primary", use_container_width=True, key="btn_sihd_1click_live"):
+            e_url = st.session_state.get("sihd_enom_url", "https://mbpkalimantan.enomarea4.com/")
+            e_usr = st.session_state.get("sihd_enom_user", "enom")
+            e_pwd = st.session_state.get("sihd_enom_pass", "Huawei2026@")
+            e_ep  = st.session_state.get("sihd_enom_ep", "https://mbpkalimantan.enomarea4.com/data.json")
+            with st.spinner("Menarik data.json live & membandingkan dengan update sebelumnya..."):
+                df_p_live, diag_live = sihd_fetch_enom_sitedown(e_url, e_usr, e_pwd, custom_endpoint=e_ep)
+            if diag_live.get("ok") and not df_p_live.empty:
+                snap_rec, _ = sihd_fast_save_snapshot(df_p_live, today_str, "Live data.json", st.session_state.get("sihd_hd_name_aktif", "HD"))
+                st.session_state["sihd_active_tgl_cmp"] = today_str
+                st.session_state["sihd_flash_msg"] = f"⚡ **{snap_rec['Label_Update']}** berhasil ditarik otomatis ({snap_rec['Total_Down_5NOP']} site di 5 NOP / {snap_rec['Total_Down_All']} total) — Ringkasan Per PIC & Compare langsung terupdate!"
+                st.rerun()
+            else:
+                st.session_state["sihd_last_pull_err"] = diag_live
+                st.warning(f"⚠️ {diag_live.get('message')}")
+    with ctop4:
+        st.write("")
+        if st.button("☁️ Sync", use_container_width=True, key="btn_sihd_sync_now"):
             sihd_fast_load_tracking(force=True)
             sihd_fast_load_snapshots(force=True)
-            st.session_state["sihd_flash_msg"] = "✅ Data Tracking & Snapshot Site Down disinkronkan dari Cloud!"
+            st.session_state["sihd_flash_msg"] = "✅ Cache Tracking & Snapshot tersinkron!"
             st.rerun()
 
     # 5 TAB SIMPEL & JELAS
     sihd_nav = st.radio(
         "Sub-Menu SiHD:",
         [
-            "📊 1. Radar Site Down & Compare",
+            "📊 1. Ringkas Per PIC & Compare",
             "🚐 2. Tracking Tim MBP/CME",
             "📸 3. Capture Report & History",
             "🗂️ 4. Master Tim & All Site",
@@ -13913,87 +14210,73 @@ elif menu == "🚨 SiHD (Pergerakan Tim)":
         key="sihd_sub_nav",
         label_visibility="collapsed"
     )
-    st.markdown("<hr style='margin: 8px 0 16px 0;'>", unsafe_allow_html=True)
+    st.markdown("<hr style='margin: 8px 0 14px 0;'>", unsafe_allow_html=True)
 
     # =====================================================================
-    # TAB 1: RADAR SITE DOWN & COMPARE (SIMPLE, VISUAL, DELTA UPDATE #1 -> #2)
+    # TAB 1: RINGKAS PER PIC (ANTI PANJANG!) + KONFIRMASI RCA + BY REQUEST CUSTOMER + COMPARE
     # =====================================================================
-    if sihd_nav == "📊 1. Radar Site Down & Compare":
-        # A. KOTAK RINGKAS TARIK / UPLOAD UPDATE SITE DOWN
-        with st.container(border=True):
-            st.markdown("##### 📥 Tarik / Upload Update Site Down (`SiteDown_*.xls` dari `mbpkalimantan.enomarea4.com`)")
-            st.caption("Tidak semua site di file masuk ke Tracking MBP — setiap upload disimpan sebagai **Snapshot Update #1, #2, dst.** lalu otomatis di-**compare** dengan Tracking MBP untuk mendeteksi mana yang **⚡ UP via Backup MBP** dan mana yang **🔌 UP Sendiri (PLN Nyala)**.")
-            tu1, tu2 = st.tabs(["🌐 Tarik Live `data.json` (1 Klik)", "📂 Upload `SiteDown_*.xls` / `data.json` & Paste"])
+    if sihd_nav == "📊 1. Ringkas Per PIC & Compare":
+        # Expander Pengaturan Portal / Upload Manual (tertutup rapi secara default agar tampilan ringkas!)
+        with st.expander("⚙️ Pengaturan Portal `data.json` atau Upload File Manual (`.xls` / `.json` / Paste)", expanded=bool(st.session_state.get("sihd_last_pull_err"))):
+            if st.session_state.get("sihd_last_pull_err"):
+                dl = st.session_state.pop("sihd_last_pull_err")
+                st.warning(dl.get("message", ""))
+                st.write("Log:", dl.get("tried", []))
+                if dl.get("preview"):
+                    st.code(dl.get("preview"), language="text")
+            tu1, tu2 = st.tabs(["🌐 Setting URL & Akun ENOM", "📂 Upload Manual `.xls` / `.json` & Paste"])
             with tu1:
-                with st.form("form_enom_pull_v18"):
+                with st.form("form_enom_pull_v20"):
                     ew1, ew2, ew3 = st.columns([1.8, 1.0, 1.0])
                     enom_url = ew1.text_input("URL Portal:", value=st.session_state.get("sihd_enom_url", "https://mbpkalimantan.enomarea4.com/"))
                     enom_user = ew2.text_input("User:", value=st.session_state.get("sihd_enom_user", "enom"))
                     enom_pass = ew3.text_input("Password:", value=st.session_state.get("sihd_enom_pass", "Huawei2026@"), type="password")
                     ew4, ew5 = st.columns([2.2, 1.0])
-                    enom_ep = ew4.text_input("Endpoint Data JSON / Export:", value=st.session_state.get("sihd_enom_ep", "https://mbpkalimantan.enomarea4.com/data.json"))
+                    enom_ep = ew4.text_input("Endpoint Data JSON:", value=st.session_state.get("sihd_enom_ep", "https://mbpkalimantan.enomarea4.com/data.json"))
                     enom_tgl = ew5.date_input("Tanggal:", value=datetime.date.today())
-                    go_pull = st.form_submit_button("🔄 TARIK LIVE SITE DOWN (`data.json`) & COMPARE SEKARANG", type="primary", use_container_width=True)
+                    go_pull = st.form_submit_button("💾 SIMPAN SETTING & TARIK LIVE SEKARANG", type="primary", use_container_width=True)
                 if go_pull:
                     st.session_state["sihd_enom_url"] = enom_url
                     st.session_state["sihd_enom_user"] = enom_user
                     st.session_state["sihd_enom_pass"] = enom_pass
                     st.session_state["sihd_enom_ep"] = enom_ep
-                    with st.spinner("Menarik data.json dari mbpkalimantan.enomarea4.com..."):
+                    with st.spinner("Menarik data.json..."):
                         df_p_web, diag_w = sihd_fetch_enom_sitedown(enom_url, enom_user, enom_pass, custom_endpoint=enom_ep)
                     if diag_w.get("ok") and not df_p_web.empty:
-                        snap_rec, _ = sihd_fast_save_snapshot(df_p_web, enom_tgl.strftime("%Y-%m-%d"), "Web ENOM data.json", st.session_state.get("sihd_hd_name_aktif", "HD"))
+                        snap_rec, _ = sihd_fast_save_snapshot(df_p_web, enom_tgl.strftime("%Y-%m-%d"), "Live data.json", st.session_state.get("sihd_hd_name_aktif", "HD"))
                         st.session_state["sihd_active_tgl_cmp"] = enom_tgl.strftime("%Y-%m-%d")
-                        st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** berhasil ditarik live ({snap_rec['Total_Down_5NOP']} site di 5 NOP / {snap_rec['Total_Down_All']} total)!"
+                        st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** berhasil ditarik ({snap_rec['Total_Down_5NOP']} site di 5 NOP)!"
                         st.rerun()
                     else:
                         st.warning(f"⚠️ {diag_w.get('message')}")
-                        with st.expander("🔍 Detail Log Koneksi & Preview Respon (Kirim ini jika masih gagal)", expanded=True):
-                            st.write("**Log Request:**", diag_w.get("tried", []))
-                            if diag_w.get("preview"):
-                                st.code(diag_w.get("preview"), language="text")
-
+                        st.write("Log:", diag_w.get("tried", []))
+                        if diag_w.get("preview"): st.code(diag_w.get("preview"))
             with tu2:
                 uc1, uc2, uc3 = st.columns([2.2, 1.0, 1.3])
-                up_sd_file = uc1.file_uploader("Upload `SiteDown_*.xls` / `.xlsx` / `.csv` / `data.json`:", type=["xls", "xlsx", "xml", "csv", "json"], key="sihd_up_sd_v18", label_visibility="collapsed")
-                tgl_snap = uc2.date_input("Tanggal:", value=datetime.date.today(), key="sihd_tgl_snap_v18", label_visibility="collapsed")
-                if uc3.button("⚡ PROSES & COMPARE FILE", type="primary", use_container_width=True, key="btn_snap_upload_v18"):
-                    if up_sd_file is None:
-                        st.warning("⚠️ Pilih file `SiteDown_*.xls` atau `data.json` terlebih dahulu.")
-                    else:
+                up_sd_file = uc1.file_uploader("Upload `.xls`/`.xlsx`/`.json`/`.csv`:", type=["xls", "xlsx", "xml", "csv", "json"], key="sihd_up_sd_v20", label_visibility="collapsed")
+                tgl_snap = uc2.date_input("Tanggal:", value=datetime.date.today(), key="sihd_tgl_snap_v20", label_visibility="collapsed")
+                if uc3.button("⚡ PROSES FILE", type="primary", use_container_width=True, key="btn_snap_upload_v20"):
+                    if up_sd_file is not None:
                         try:
                             fn_low = up_sd_file.name.lower()
                             if fn_low.endswith(".json"):
-                                jd_up = json.loads(up_sd_file.getvalue().decode("utf-8-sig", errors="ignore"))
-                                recs_j, _ = _sihd_find_best_records_in_json(jd_up)
+                                recs_j, _ = _sihd_find_best_records_in_json(json.loads(up_sd_file.getvalue().decode("utf-8-sig", errors="ignore")))
                                 df_parsed_sd = _sihd_extract_sitedown_from_records(recs_j)
                             elif fn_low.endswith(".csv"):
-                                raw_f = pd.read_csv(up_sd_file)
-                                df_parsed_sd = _sihd_extract_sitedown_from_records(raw_f.to_dict(orient="records"))
+                                df_parsed_sd = _sihd_extract_sitedown_from_records(pd.read_csv(up_sd_file).to_dict(orient="records"))
                             else:
-                                raw_f = parse_excel_smart_header(up_sd_file, sheet_name=0, target_keywords=("site id", "site_id", "siteid", "site"))
-                                df_parsed_sd = _sihd_extract_sitedown_from_records(raw_f.to_dict(orient="records"))
-                            if df_parsed_sd.empty:
-                                st.warning("⚠️ Tidak ada data Site Down valid terbaca di file tersebut.")
-                            else:
-                                snap_rec, ok_cl = sihd_fast_save_snapshot(df_parsed_sd, tgl_snap.strftime("%Y-%m-%d"), up_sd_file.name, st.session_state.get("sihd_hd_name_aktif", "HD"))
+                                df_parsed_sd = _sihd_extract_sitedown_from_records(parse_excel_smart_header(up_sd_file, sheet_name=0, target_keywords=("site id", "site_id", "siteid", "site")).to_dict(orient="records"))
+                            if not df_parsed_sd.empty:
+                                snap_rec, _ = sihd_fast_save_snapshot(df_parsed_sd, tgl_snap.strftime("%Y-%m-%d"), up_sd_file.name, st.session_state.get("sihd_hd_name_aktif", "HD"))
                                 st.session_state["sihd_active_tgl_cmp"] = tgl_snap.strftime("%Y-%m-%d")
-                                st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** tersimpan ({snap_rec['Total_Down_5NOP']} site di 5 NOP / {snap_rec['Total_Down_All']} total) — hasil Compare langsung tampil di bawah!"
+                                st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** tersimpan ({snap_rec['Total_Down_5NOP']} site di 5 NOP)!"
                                 st.rerun()
+                            else:
+                                st.warning("⚠️ Tidak ada data Site Down terbaca.")
                         except Exception as e_up:
                             st.error(f"Gagal membaca file: {e_up}")
-                pasted_v18 = st.text_area("Atau Paste Cepat Tabel Site Down dari Browser (Ctrl+C ➔ Ctrl+V):", height=85, key="sihd_paste_v18")
-                if st.button("📋 Simpan Hasil Paste sebagai Update Snapshot", use_container_width=True, key="btn_paste_snap_v18"):
-                    df_ps = sihd_parse_pasted_sitedown(pasted_v18)
-                    if not df_ps.empty:
-                        snap_rec, _ = sihd_fast_save_snapshot(df_ps, today_str, "Paste Web", st.session_state.get("sihd_hd_name_aktif", "HD"))
-                        st.session_state["sihd_active_tgl_cmp"] = today_str
-                        st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** dari Paste tersimpan ({len(df_ps)} site)!"
-                        st.rerun()
-                    else:
-                        st.warning("Belum ada Site ID terbaca.")
 
-        # B. FILTER & PILIHAN UPDATE YANG DIBANDINGKAN (SIMPEL 1 BARIS)
+        # BAR FILTER 1 BARIS (Tanggal + NOP + Pembanding Update)
         snaps_all = sihd_fast_load_snapshots(force=False)
         avail_dates = sorted(list({s["Tanggal_Event"] for s in snaps_all if s.get("Tanggal_Event")}), reverse=True)
         if today_str not in avail_dates:
@@ -14002,246 +14285,423 @@ elif menu == "🚨 SiHD (Pergerakan Tim)":
         if def_tgl not in avail_dates:
             def_tgl = avail_dates[0]
 
-        fl1, fl2, fl3, fl4 = st.columns([1.0, 1.3, 1.1, 1.1])
-        pick_tgl_cmp = fl1.selectbox("📅 Tanggal History:", avail_dates, index=avail_dates.index(def_tgl), key="sihd_v18_tgl")
-        pick_nop_cmp = fl2.selectbox("📍 Filter NOP:", ["5 NOP KUT Kalimantan"] + SIHD_5_NOPS + ["Semua NOP (Termasuk Kaltim)"], key="sihd_v18_nop")
-        pick_rca_cmp = fl3.multiselect("🔍 Filter RCA:", ["Power", "Transport", "Other"], default=[], placeholder="Semua RCA", key="sihd_v18_rca")
-        pick_cls_cmp = fl4.multiselect("⭐ Site Class:", ["Diamond", "Platinum", "Gold", "Silver", "Bronze"], default=[], placeholder="Semua Class", key="sihd_v18_cls")
+        fl1, fl2, fl3 = st.columns([1.0, 1.4, 2.0])
+        pick_tgl_cmp = fl1.selectbox("📅 Tanggal:", avail_dates, index=avail_dates.index(def_tgl), key="sihd_v20_tgl")
+        pick_nop_cmp = fl2.selectbox("📍 Filter NOP:", ["5 NOP KUT Kalimantan"] + SIHD_5_NOPS + ["Semua NOP (Termasuk Kaltim)"], key="sihd_v20_nop")
 
         snaps_day = [s for s in snaps_all if s.get("Tanggal_Event") == pick_tgl_cmp]
-        if not snaps_day:
-            st.info(f"📭 Belum ada tarikan/upload **Update Site Down** untuk tanggal **`{pick_tgl_cmp}`**. Upload file `SiteDown_*.xls` di kotak atas untuk langsung melihat hasil Compare!")
-        else:
-            # Pilih Update Sebelumnya vs Update Terbaru (default otomatis: 2 update terakhir!)
-            snap_labels = [f"{s['Label_Update']} · {s['Total_Down_5NOP']} site (5 NOP) · {s['Sumber_File'][:24]}" for s in snaps_day]
+        snap_prev_obj, snap_curr_obj = None, None
+        if snaps_day:
+            snap_labels = [f"{s['Label_Update']} ({s['Total_Down_5NOP']} site)" for s in snaps_day]
             snap_curr_obj = snaps_day[-1]
-            snap_prev_obj = snaps_day[-2] if len(snaps_day) >= 2 else None
-
             if len(snaps_day) >= 2:
-                cs1, cs2 = st.columns(2)
-                idx_prev_pick = cs1.selectbox("⏮️ Update Sebelumnya (Pembanding):", range(len(snaps_day)), index=len(snaps_day) - 2, format_func=lambda i: snap_labels[i], key="sihd_v18_sprev")
-                idx_curr_pick = cs2.selectbox("⏭️ Update Terbaru:", range(len(snaps_day)), index=len(snaps_day) - 1, format_func=lambda i: snap_labels[i], key="sihd_v18_scurr")
-                snap_prev_obj = snaps_day[idx_prev_pick] if idx_prev_pick != idx_curr_pick else None
-                snap_curr_obj = snaps_day[idx_curr_pick]
+                sc1, sc2 = fl3.columns(2)
+                idx_p = sc1.selectbox("⏮️ Sebelumnya:", range(len(snaps_day)), index=len(snaps_day) - 2, format_func=lambda i: snap_labels[i], key="sihd_v20_sprev")
+                idx_c = sc2.selectbox("⏭️ Terbaru:", range(len(snaps_day)), index=len(snaps_day) - 1, format_func=lambda i: snap_labels[i], key="sihd_v20_scurr")
+                snap_prev_obj = snaps_day[idx_p] if idx_p != idx_c else None
+                snap_curr_obj = snaps_day[idx_c]
             else:
-                st.caption(f"ℹ️ Baru ada **1 snapshot** hari ini (`{snap_labels[0]}`). Saat Anda upload **Update #2** nanti, sistem otomatis menampilkan site mana yang **⚡ UP via Backup MBP** vs **🔌 UP Sendiri (PLN Nyala)**.")
+                fl3.info(f"📸 Aktif: **{snap_labels[0]}** · Klik tombol **🔄 1-KLIK TARIK UPDATE LIVE** nanti untuk membandingkan Update #1 vs #2.")
 
-            # JALANKAN ENGINE COMPARE SNAPSHOT vs TRACKING MBP
+        if not snaps_day:
+            st.info(f"📭 Belum ada data Site Down tanggal **`{pick_tgl_cmp}`**. Klik tombol biru **🔄 1-KLIK TARIK UPDATE LIVE (data.json)** di kanan atas untuk langsung menarik data & melihat ringkasan per PIC!")
+        else:
+            # Jalankan Compare Snapshot vs Tracking & bangun Ringkasan Kompak Per PIC
             sum_cmp, df_up_cmp, df_curr_cmp = sihd_compare_snapshots_vs_tracking(
-                snap_prev_obj, snap_curr_obj, df_mbp_cloud, pick_tgl_cmp, mbp_info_map,
-                nop_filter=pick_nop_cmp, rca_filter=pick_rca_cmp, cls_filter=pick_cls_cmp
+                snap_prev_obj, snap_curr_obj, df_mbp_cloud, pick_tgl_cmp, mbp_info_map, nop_filter=pick_nop_cmp
+            )
+            df_pic_mat = sihd_build_per_pic_matrix(
+                df_curr_cmp, df_mbp_cloud, pick_tgl_cmp, df_mbp_master, mbp_info_map, nop_filter=pick_nop_cmp
             )
 
-            # C. KARTU ALUR VISUAL (FLOW BANNER — LANGSUNG PAHAM DALAM 3 DETIK!)
+            # Banner Visual Delta Ringkas
             st.markdown(render_sihd_delta_flow_html(sum_cmp), unsafe_allow_html=True)
 
-            # D. 4 SUB-TAB SUPER RAPI & MUDAH DIPAHAMI
+            # 4 SUB-TAB SUPER RINGKAS & FOKUS
             st_c1, st_c2, st_c3, st_c4 = st.tabs([
-                f"🟢 Site Sudah UP ({sum_cmp['up_total']} · ⚡{sum_cmp['up_backup']} Backup / 🔌{sum_cmp['up_sendiri']} Sendiri)",
-                f"🔴 Masih Down ({sum_cmp['curr_count']} · 🚐{sum_cmp['curr_backup']} Backup)",
-                "➕ Pilih Site untuk Backup / Klarifikasi (Dropdown)",
-                f"📈 Tren Update Hari Ini ({len(snaps_day)}x)"
+                f"👥 1. Ringkas Per PIC ({len(df_pic_mat)} PIC) & Konfirmasi",
+                "⭐ 2. Dispatch By Request Customer / Bebas",
+                f"🟢 3. Compare UP ({sum_cmp['up_total']} · ⚡{sum_cmp['up_backup']} Bkp / 🔌{sum_cmp['up_sendiri']} Sendiri)",
+                f"📋 4. Detail Flat Site Down ({sum_cmp['curr_count']})"
             ])
 
-            # SUB-1: ANALISA SITE SUDAH UP (UP VIA BACKUP MBP vs UP SENDIRI!)
+            # -------------------------------------------------------------
+            # SUB-1: COMPACT PER-PIC BOARD + KONFIRMASI & DISPATCH PER PIC
+            # -------------------------------------------------------------
             with st_c1:
+                st.markdown(render_sihd_per_pic_board_html(df_pic_mat), unsafe_allow_html=True)
+
+                # PANEL KONFIRMASI & DISPATCH PER PIC (Klik 1 PIC -> hanya muncul site milik PIC itu -> tidak panjang!)
+                if not df_pic_mat.empty:
+                    with st.container(border=True):
+                        st.markdown("##### ⚡ Konfirmasi Awal & Dispatch Cepat per PIC (Pilih 1 PIC di Bawah)")
+                        pic_sel_map = {}
+                        pic_sel_opts = []
+                        for _, rm in df_pic_mat.iterrows():
+                            if not rm["_sites"]:
+                                continue
+                            lb_p = f"{rm['PIC_MBP']} ({rm['NOP']}) — {int(rm['Total_Terdampak'])} Site (⚡{int(rm['Power_Site'])} Power · 📡{int(rm['Non_Power_Site'])} Non-Power · ⚠️{int(rm['Belum_Konfirmasi'])} Blm Konf)"
+                            pic_sel_map[lb_p] = rm
+                            pic_sel_opts.append(lb_p)
+
+                        if pic_sel_opts:
+                            cp_s1, cp_s2 = st.columns([2.2, 1.2])
+                            pick_pic_lbl = cp_s1.selectbox("🚐 Pilih PIC untuk Konfirmasi / Dispatch:", pic_sel_opts, key="sihd_v20_pick_pic")
+                            sel_pic_row = pic_sel_map[pick_pic_lbl]
+                            sel_pic_name = sel_pic_row["PIC_MBP"]
+                            sel_sites = sel_pic_row["_sites"]
+
+                            # Info Homebase / Posisi terakhir PIC
+                            if not sel_pic_name.startswith("(Tanpa PIC"):
+                                orig_pic = sihd_get_pic_current_origin(df_mbp_cloud, sel_pic_name, pick_tgl_cmp, mbp_info_map)
+                                asal_badge = f"🔀 Antar-Site ({orig_pic['prev_site_id']})" if orig_pic["tipe_asal"] == "ANTAR_SITE" else f"🏠 Homebase ({orig_pic['asal_lbl']})"
+                                cp_s2.info(f"**Asal Jarak:** {asal_badge}\n\n**Backup Ke-** {orig_pic['next_backup_ke']} hari ini")
+
+                            # Tombol 1-klik Auto-Konfirmasi semua Non-Power (Transmisi / Hardware / SPS / Corporate) milik PIC ini!
+                            non_pwr_untracked = [s for s in sel_sites if (s.get("Track_Code") == "NONE" and not s["_diag"]["is_mbp_scope"])]
+                            if non_pwr_untracked:
+                                if st.button(f"🚫 1-KLIK AUTO-KONFIRMASI {len(non_pwr_untracked)} SITE NON-POWER ({sel_pic_name}) — Transmisi/Hardware/SPS (Tim Tidak Disalahkan)", use_container_width=True, key=f"btn_autonp_{sel_pic_name}"):
+                                    hd_nm = st.session_state.get("sihd_hd_name_aktif") or "Helpdesk"
+                                    now_c = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                    mp = mbp_info_map.get(sel_pic_name.upper(), {})
+                                    np_recs = []
+                                    for ns in non_pwr_untracked:
+                                        dg = ns["_diag"]
+                                        np_recs.append({
+                                            "Track_ID": f"MBP-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{_pysecrets.token_hex(3)}",
+                                            "Tanggal_Event": pick_tgl_cmp, "Timestamp": now_c, "NOP": ns["NOP"],
+                                            "Sub_Cluster": mp.get("Sub_Cluster") or ns["TO_Cluster"] or "-",
+                                            "Shift": sihd_shift_default, "Helpdesk_PIC": hd_nm,
+                                            "Tim_MBP": sel_pic_name, "Role_Tim": mp.get("Role", "MBP"),
+                                            "ID_MBP": mp.get("ID_MBP", "-"), "Unit_Genset_MBP": mp.get("Genset_Unit", "-"),
+                                            "Site_ID": ns["Site_ID"], "Site_Name": ns["Site_Name"] or ns["Site_ID"],
+                                            "Status_Site": "🟢 UP (PLN NORMAL)" if dg["bucket"] == "ACTUAL_UP" else "🔴 DOWN",
+                                            "Status_Pergerakan": "❌ Tidak Bisa Akses / Batal",
+                                            "Status_Klarifikasi_HD": dg["suggest_kl"], "Reason_HD": dg["suggest_rsn"],
+                                            "Tipe_Penugasan": SIHD_PENUGASAN_OPTS[0], "Backup_Ke": "0",
+                                            "Tipe_Asal": "HOMEBASE", "Asal_Posisi_Tim": "-",
+                                            "Lat_Tim": "", "Lon_Tim": "", "Lat_Site": "", "Lon_Site": "",
+                                            "Jarak_Lurus_km": "-", "Est_Jalan_km": "-", "Est_Waktu_Tempuh": "-",
+                                            "Waktu_Down": ns["Waktu_Down"], "Waktu_OnSite": "", "Waktu_Up": "",
+                                            "Durasi_Down": ns["Aging"], "BBM_Liter": "-", "Tiket_Incident": ns["Tiket_Incident"],
+                                            "Keterangan": f"Auto-RCA: {ns['RCA']} | {ns['Remarks_Web']}",
+                                            "Riwayat_Update": f"[{now_c[11:16]}] Auto-Konfirmasi: {dg['suggest_rsn']}", "Updated_At": now_c
+                                        })
+                                    if sihd_fast_append_rows(np_recs):
+                                        st.session_state["sihd_flash_msg"] = f"🚫 **{len(np_recs)} site Non-Power** ({sel_pic_name}) otomatis dikonfirmasi Bukan Ranah MBP (Transmisi/HW/SPS)!"
+                                        st.rerun()
+
+                            # Tabel Interaktif Kompak Khusus Site Milik 1 PIC Ini!
+                            pic_all_names = sorted(df_mbp_master["Nama"].dropna().astype(str).unique().tolist()) if not df_mbp_master.empty else []
+                            ed_rows = []
+                            for s_it in sel_sites:
+                                dg = s_it["_diag"]
+                                already_tr = s_it.get("Track_Code") != "NONE"
+                                sm_s = site_master_all.get(s_it["Site_ID"], {})
+                                jarak_s = "-"
+                                if not sel_pic_name.startswith("(Tanpa PIC") and sm_s.get("Lat") is not None:
+                                    op_d = sihd_get_pic_current_origin(df_mbp_cloud, sel_pic_name, pick_tgl_cmp, mbp_info_map)
+                                    if op_d["lat"] is not None:
+                                        dk_v = haversine_km(op_d["lat"], op_d["lon"], sm_s["Lat"], sm_s["Lon"])
+                                        jarak_s = f"{round(dk_v*1.35, 1)} km" if dk_v is not None else "-"
+                                ed_rows.append({
+                                    "Simpan": False,
+                                    "Track_ID": s_it.get("Track_ID", ""),
+                                    "Site_ID": s_it["Site_ID"],
+                                    "Site_Name": s_it["Site_Name"][:26],
+                                    "Class": s_it["Site_Class"],
+                                    "RCA_Auto": f"{dg['short_tag']} ({s_it['RCA']})",
+                                    "Aging": s_it["Aging"],
+                                    "Est_KM": jarak_s,
+                                    "Status_Saat_Ini": s_it["Status_Tracking"],
+                                    "PIC_Dispatch": sel_pic_name if not sel_pic_name.startswith("(Tanpa PIC") else (pic_all_names[0] if pic_all_names else ""),
+                                    "Keputusan_HD": (
+                                        s_it["Status_Tracking"] if False else
+                                        (SIHD_KLARIFIKASI_OPTS[0] if (already_tr and s_it["Track_Code"] == "BACKUP") else dg["suggest_kl"])
+                                    ),
+                                    "Alasan_Reason": s_it["Reason_Tracking"] if (already_tr and s_it["Reason_Tracking"] != "-") else dg["suggest_rsn"],
+                                    "Pergerakan": s_it["Pergerakan_Tracking"] if (already_tr and s_it["Pergerakan_Tracking"] != "-") else ("🚗 OTW ke Site" if dg["is_mbp_scope"] and dg["bucket"] == "POWER" else "❌ Tidak Bisa Akses / Batal"),
+                                    "Remark_HD": s_it["Remarks_Web"] if s_it["Remarks_Web"] != "-" else ""
+                                })
+
+                            pic_dd_all = sorted(list(set([""] + pic_all_names + [sel_pic_name])))
+                            with st.form(f"form_pic_triage_{sel_pic_name}"):
+                                st.caption("Centang kolom **`Simpan`** pada site yang ingin Anda **Dispatch Backup** atau **Konfirmasi Tidak Bisa Backup / Non-Power**, lalu klik Simpan (1× batch kilat!).")
+                                df_triage_out = st.data_editor(
+                                    pd.DataFrame(ed_rows),
+                                    hide_index=True,
+                                    use_container_width=True,
+                                    height=min(max((len(ed_rows) + 1) * 36 + 24, 180), 420),
+                                    disabled=["Track_ID", "Site_ID", "Site_Name", "Class", "RCA_Auto", "Aging", "Est_KM", "Status_Saat_Ini"],
+                                    column_config={
+                                        "Simpan": st.column_config.CheckboxColumn("Simpan?", width="small"),
+                                        "Track_ID": None,
+                                        "Site_ID": st.column_config.TextColumn("Site", width="small"),
+                                        "Class": st.column_config.TextColumn("Cls", width="small"),
+                                        "Est_KM": st.column_config.TextColumn("Est km", width="small"),
+                                        "PIC_Dispatch": st.column_config.SelectboxColumn("PIC MBP/CME", options=pic_dd_all),
+                                        "Keputusan_HD": st.column_config.SelectboxColumn("Konfirmasi / Keputusan HD", options=SIHD_KLARIFIKASI_OPTS, required=True),
+                                        "Alasan_Reason": st.column_config.SelectboxColumn("Alasan / Reason HD", options=SIHD_REASON_OPTS),
+                                        "Pergerakan": st.column_config.SelectboxColumn("Pergerakan Tim", options=MBP_MOVE_STATUS_OPTS),
+                                        "Remark_HD": st.column_config.TextColumn("Catatan HD", width="medium")
+                                    },
+                                    key=f"ed_triage_{sel_pic_name}"
+                                )
+                                btn_save_triage = st.form_submit_button(f"🚀 SIMPAN KONFIRMASI & DISPATCH ({sel_pic_name}) — 1× BATCH KILAT", type="primary", use_container_width=True)
+
+                            if btn_save_triage:
+                                hd_nm = st.session_state.get("sihd_hd_name_aktif") or "Helpdesk"
+                                now_c = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                sim_tr = df_mbp_cloud.copy()
+                                orig_map_tr = {str(r["Track_ID"]): r for _, r in df_mbp_cloud.iterrows()} if not df_mbp_cloud.empty else {}
+                                site_lookup_sel = {s["Site_ID"]: s for s in sel_sites}
+                                to_ins, to_upd = [], []
+
+                                for _, rt_o in df_triage_out.iterrows():
+                                    if not bool(rt_o.get("Simpan")):
+                                        continue
+                                    sid_t = _clean_cell_str(rt_o.get("Site_ID"))
+                                    pic_d = _clean_cell_str(rt_o.get("PIC_Dispatch")) or sel_pic_name
+                                    kl_d = _clean_cell_str(rt_o.get("Keputusan_HD"))
+                                    rs_d = _clean_cell_str(rt_o.get("Alasan_Reason")) or "Normal Backup"
+                                    mv_d = _clean_cell_str(rt_o.get("Pergerakan")) or "🚗 OTW ke Site"
+                                    ket_d = _clean_cell_str(rt_o.get("Remark_HD"))
+                                    tid_ex = _clean_cell_str(rt_o.get("Track_ID"))
+                                    s_src = site_lookup_sel.get(sid_t, {})
+
+                                    is_no_b = any(k in kl_d.lower() for k in ("tidak bisa", "bukan ranah", "pln normal", "antri"))
+                                    st_site_d = "🟢 UP (PLN NORMAL)" if "pln normal" in kl_d.lower() else ("🟡 ON BACKUP MBP (UP)" if ("selesai" in kl_d.lower() or "on site" in mv_d.lower()) else "🔴 DOWN")
+                                    if is_no_b and ("otw" in mv_d.lower() or "on site" in mv_d.lower()):
+                                        mv_d = "🏠 Standby / Kembali Homebase" if "antri" in kl_d.lower() else "❌ Tidak Bisa Akses / Batal"
+
+                                    if tid_ex and tid_ex in orig_map_tr:
+                                        ru = {c: _clean_cell_str(orig_map_tr[tid_ex].get(c)) for c in COLS_SIHD_MBP}
+                                        ru["Tim_MBP"] = pic_d
+                                        ru["Status_Site"] = st_site_d
+                                        ru["Status_Pergerakan"] = mv_d
+                                        ru["Status_Klarifikasi_HD"] = kl_d
+                                        ru["Reason_HD"] = rs_d
+                                        if ket_d: ru["Keterangan"] = ket_d
+                                        ru["Riwayat_Update"] = (ru["Riwayat_Update"] + f" ➔ [{now_c[11:16]}] {kl_d} ({rs_d})").strip(" ➔")
+                                        ru["Updated_At"] = now_c
+                                        to_upd.append(ru)
+                                    else:
+                                        sm_d = site_master_all.get(sid_t, {})
+                                        lt_s, ln_s = sm_d.get("Lat"), sm_d.get("Lon")
+                                        orig_d = sihd_get_pic_current_origin(sim_tr, pic_d, pick_tgl_cmp, mbp_info_map)
+                                        mp = orig_d["pic_meta"]
+                                        dk = haversine_km(orig_d["lat"], orig_d["lon"], lt_s, ln_s) if (not is_no_b and orig_d["lat"] is not None and lt_s is not None) else None
+                                        ek = round(dk * 1.35, 1) if dk is not None else None
+                                        rec_n = {
+                                            "Track_ID": f"MBP-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{_pysecrets.token_hex(3)}",
+                                            "Tanggal_Event": pick_tgl_cmp, "Timestamp": now_c,
+                                            "NOP": s_src.get("NOP") or mp.get("NOP", "Palangkaraya"),
+                                            "Sub_Cluster": mp.get("Sub_Cluster") or s_src.get("TO_Cluster", "-"),
+                                            "Shift": sihd_shift_default, "Helpdesk_PIC": hd_nm,
+                                            "Tim_MBP": pic_d, "Role_Tim": mp.get("Role", "MBP"),
+                                            "ID_MBP": mp.get("ID_MBP", "-"), "Unit_Genset_MBP": mp.get("Genset_Unit", "-"),
+                                            "Site_ID": sid_t, "Site_Name": s_src.get("Site_Name") or sid_t,
+                                            "Status_Site": st_site_d, "Status_Pergerakan": mv_d,
+                                            "Status_Klarifikasi_HD": kl_d, "Reason_HD": rs_d,
+                                            "Tipe_Penugasan": "⭐ By Request Customer (Luar Terdampak)" if "request" in kl_d.lower() else SIHD_PENUGASAN_OPTS[0],
+                                            "Backup_Ke": "0" if is_no_b else str(orig_d["next_backup_ke"]),
+                                            "Tipe_Asal": orig_d["tipe_asal"], "Asal_Posisi_Tim": orig_d["asal_lbl"],
+                                            "Lat_Tim": f"{orig_d['lat']:.6f}" if orig_d["lat"] is not None else "",
+                                            "Lon_Tim": f"{orig_d['lon']:.6f}" if orig_d["lon"] is not None else "",
+                                            "Lat_Site": f"{lt_s:.6f}" if lt_s is not None else "",
+                                            "Lon_Site": f"{ln_s:.6f}" if ln_s is not None else "",
+                                            "Jarak_Lurus_km": str(dk) if dk is not None else "-",
+                                            "Est_Jalan_km": str(ek) if ek is not None else "-",
+                                            "Est_Waktu_Tempuh": _calc_eta_str(ek) if ek is not None else "-",
+                                            "Waktu_Down": s_src.get("Waktu_Down", now_c[:16]),
+                                            "Waktu_OnSite": now_c[:16] if "ON SITE" in mv_d.upper() else "",
+                                            "Waktu_Up": now_c[:16] if ("UP" in st_site_d.upper() or "CLEAR" in mv_d.upper()) else "",
+                                            "Durasi_Down": s_src.get("Aging", "0 mnt"), "BBM_Liter": "-",
+                                            "Tiket_Incident": s_src.get("Tiket_Incident", "-"),
+                                            "Keterangan": ket_d or s_src.get("Remarks_Web", "-"),
+                                            "Riwayat_Update": f"[{now_c[11:16]}] {kl_d} · {orig_d['tipe_asal']} ({ek or '-'} km)",
+                                            "Updated_At": now_c
+                                        }
+                                        to_ins.append(rec_n)
+                                        sim_tr = pd.concat([sim_tr, pd.DataFrame([rec_n], columns=COLS_SIHD_MBP)], ignore_index=True)
+
+                                if not to_ins and not to_upd:
+                                    st.warning("⚠️ Centang minimal 1 baris di kolom `Simpan?` terlebih dahulu.")
+                                else:
+                                    ok1 = sihd_fast_batch_update(to_upd) if to_upd else True
+                                    ok2 = sihd_fast_append_rows(to_ins) if to_ins else True
+                                    if ok1 and ok2:
+                                        st.session_state["sihd_flash_msg"] = f"✅ Berhasil menyimpan **{len(to_ins)} baru + {len(to_upd)} update** untuk **{sel_pic_name}**!"
+                                        st.rerun()
+
+            # -------------------------------------------------------------
+            # SUB-2: DISPATCH BY REQUEST CUSTOMER / BEBAS (TIDAK TERIKAT AREA TERDAMPAK!)
+            # -------------------------------------------------------------
+            with st_c2:
+                st.markdown("##### ⭐ Dispatch Bebas / By Request Customer (Di Luar Site Terdampak PIC)")
+                st.caption("Gunakan menu ini ketika Customer meminta backup site tertentu (baik dari daftar Site Down mana pun maupun ketik Site ID langsung) — tidak harus sesuai area terdampak PIC. Jarak otomatis tetap dihitung dari **Homebase Tim ➔ Pindah Antar Site**!")
+
+                with st.container(border=True):
+                    all_pics_req = [""] + sorted(df_mbp_master["Nama"].dropna().astype(str).unique().tolist()) if not df_mbp_master.empty else [""]
+                    rc1, rc2 = st.columns([1.4, 1.4])
+                    req_pic = rc1.selectbox("🚐 Pilih PIC MBP/CME (Bebas Semua NOP) *:", all_pics_req, key="sihd_req_pic")
+                    req_src_mode = rc2.radio("Sumber Site Tujuan:", ["🔴 Pilih dari All Site Down Live", "🗼 Pilih Master Site / Ketik Manual"], horizontal=True, key="sihd_req_mode")
+
+                    req_sid, req_snm, req_nop, req_tkt, req_wdown = "", "", "Palangkaraya", "-", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                    if req_src_mode.startswith("🔴"):
+                        down_all_opts = {}
+                        for it_a in (snap_curr_obj.get("_sites") or []):
+                            lb_a = f"{it_a['Site_ID']} — {it_a['Site_Name'][:24]} ({it_a['NOP']} · {it_a['Site_Class']} · {it_a['RCA']})"
+                            down_all_opts[lb_a] = it_a
+                        pick_down_req = st.selectbox("🗼 Pilih Site Down (Lintas Semua NOP):", [""] + sorted(down_all_opts.keys()), key="sihd_req_down_sel")
+                        if pick_down_req:
+                            it_r = down_all_opts[pick_down_req]
+                            req_sid, req_snm, req_nop, req_tkt, req_wdown = it_r["Site_ID"], it_r["Site_Name"], it_r["NOP"], it_r["Tiket_Incident"], it_r["Waktu_Down"]
+                    else:
+                        rm1, rm2, rm3 = st.columns([1.4, 1.2, 1.0])
+                        site_all_dd = sorted([f"{k} - {v['Site_Name']} ({v['NOP']})" for k, v in site_master_all.items()])
+                        pick_ms_req = rm1.selectbox("Pilih dari Master Site:", [""] + site_all_dd, key="sihd_req_ms_sel")
+                        man_sid_req = rm2.text_input("Atau Ketik Site ID Manual:", placeholder="Cth: PLK088", key="sihd_req_man_sid")
+                        req_nop = rm3.selectbox("NOP Site:", SIHD_5_NOPS, key="sihd_req_man_nop")
+                        raw_req_s = man_sid_req.strip() if man_sid_req.strip() else pick_ms_req
+                        req_sid = _norm_site_id(raw_req_s) or raw_req_s.strip().upper()
+                        sm_r = site_master_all.get(req_sid, {})
+                        req_snm = sm_r.get("Site_Name", req_sid)
+                        if sm_r.get("NOP"): req_nop = sm_r["NOP"]
+
+                    # Preview Jarak Otomatis HB Tim -> Antar Site
+                    orig_req = sihd_get_pic_current_origin(df_mbp_cloud, req_pic, pick_tgl_cmp, mbp_info_map) if req_pic else None
+                    sm_tgt_r = site_master_all.get(req_sid, {}) if req_sid else {}
+                    d_req = haversine_km(orig_req["lat"], orig_req["lon"], sm_tgt_r.get("Lat"), sm_tgt_r.get("Lon")) if (orig_req and orig_req["lat"] is not None and sm_tgt_r.get("Lat") is not None) else None
+                    ek_req = round(d_req * 1.35, 1) if d_req is not None else None
+                    if req_pic and orig_req:
+                        asal_r_txt = f"🔀 Antar-Site dari {orig_req['prev_site_id']}" if orig_req["tipe_asal"] == "ANTAR_SITE" else f"🏠 Homebase {orig_req['asal_lbl']}"
+                        st.info(f"🧭 **{req_pic}** · Titik Awal: **{asal_r_txt}** ➔ **{req_sid or '...'}** | Est. Jalan: **{f'{ek_req} km (ETA {_calc_eta_str(ek_req)})' if ek_req is not None else 'Koordinat site belum di Master'}** · Backup ke-**{orig_req['next_backup_ke']}** hari ini")
+
+                    rc3, rc4, rc5 = st.columns([1.2, 1.2, 1.6])
+                    req_tpg = rc3.selectbox("Tipe Penugasan:", SIHD_PENUGASAN_OPTS, index=1, key="sihd_req_tpg")
+                    req_mv = rc4.selectbox("Status Pergerakan:", MBP_MOVE_STATUS_OPTS, index=0, key="sihd_req_mv")
+                    req_ket = rc5.text_input("Keterangan / Nama Peminta Customer *:", placeholder="Cth: Request Tsel / Pak X — Prioritas VIP", key="sihd_req_ket")
+
+                    if st.button("⭐ DISPATCH BY REQUEST CUSTOMER SEKARANG (KILAT 1× APPEND)", type="primary", use_container_width=True, key="btn_sihd_req_go"):
+                        if not req_pic or not req_sid:
+                            st.error("⚠️ Pilih PIC MBP/CME dan Site Tujuan terlebih dahulu!")
+                        else:
+                            hd_nm = st.session_state.get("sihd_hd_name_aktif") or "Helpdesk"
+                            now_c = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            mp = orig_req["pic_meta"]
+                            rec_rq = {
+                                "Track_ID": f"MBP-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{_pysecrets.token_hex(2)}",
+                                "Tanggal_Event": pick_tgl_cmp, "Timestamp": now_c, "NOP": req_nop,
+                                "Sub_Cluster": mp.get("Sub_Cluster", "-"), "Shift": sihd_shift_default,
+                                "Helpdesk_PIC": hd_nm, "Tim_MBP": req_pic, "Role_Tim": mp.get("Role", "MBP"),
+                                "ID_MBP": mp.get("ID_MBP", "-"), "Unit_Genset_MBP": mp.get("Genset_Unit", "-"),
+                                "Site_ID": req_sid, "Site_Name": req_snm or req_sid,
+                                "Status_Site": "🟡 ON BACKUP MBP (UP)" if "on site" in req_mv.lower() else "🔴 DOWN",
+                                "Status_Pergerakan": req_mv,
+                                "Status_Klarifikasi_HD": "⭐ By Request Customer (Luar Terdampak)",
+                                "Reason_HD": "PIC Dialihkan — By Request Customer (Luar Terdampak)",
+                                "Tipe_Penugasan": req_tpg, "Backup_Ke": str(orig_req["next_backup_ke"]),
+                                "Tipe_Asal": orig_req["tipe_asal"], "Asal_Posisi_Tim": orig_req["asal_lbl"],
+                                "Lat_Tim": f"{orig_req['lat']:.6f}" if orig_req["lat"] is not None else "",
+                                "Lon_Tim": f"{orig_req['lon']:.6f}" if orig_req["lon"] is not None else "",
+                                "Lat_Site": f"{sm_tgt_r['Lat']:.6f}" if sm_tgt_r.get("Lat") is not None else "",
+                                "Lon_Site": f"{sm_tgt_r['Lon']:.6f}" if sm_tgt_r.get("Lon") is not None else "",
+                                "Jarak_Lurus_km": str(d_req) if d_req is not None else "-",
+                                "Est_Jalan_km": str(ek_req) if ek_req is not None else "-",
+                                "Est_Waktu_Tempuh": _calc_eta_str(ek_req) if ek_req is not None else "-",
+                                "Waktu_Down": req_wdown, "Waktu_OnSite": now_c[:16] if "ON SITE" in req_mv.upper() else "",
+                                "Waktu_Up": "", "Durasi_Down": "0 mnt", "BBM_Liter": "-",
+                                "Tiket_Incident": req_tkt, "Keterangan": req_ket.strip() or "By Request Customer",
+                                "Riwayat_Update": f"[{now_c[11:16]}] By Request Cust: {req_mv} ({ek_req or '-'} km)",
+                                "Updated_At": now_c
+                            }
+                            if sihd_fast_append_rows([rec_rq]):
+                                st.session_state["sihd_flash_msg"] = f"⭐ Dispatch **By Request Customer**: **{req_pic}** ➔ **{req_sid}** ({ek_req or '-'} km, Backup #{orig_req['next_backup_ke']}) berhasil disimpan!"
+                                st.rerun()
+
+            # -------------------------------------------------------------
+            # SUB-3: COMPARE UP (UP VIA BACKUP MBP vs UP SENDIRI) + TREN UPDATE
+            # -------------------------------------------------------------
+            with st_c3:
                 if snap_prev_obj is None:
-                    st.info("ℹ️ Upload **Update #2** (misal 1–2 jam lagi saat jumlah BTS down turun) agar perbandingan **UP via Backup MBP vs UP Sendiri** muncul otomatis di sini.")
-                elif df_up_cmp.empty:
-                    st.info("Belum ada site yang turun (UP) antara dua update yang dipilih.")
+                    st.info("ℹ️ Klik **🔄 1-KLIK TARIK UPDATE LIVE (data.json)** lagi nanti saat jumlah site down berubah — sistem otomatis memisahkan mana yang **⚡ UP via Backup MBP** dan mana yang **🔌 UP Sendiri (PLN Nyala)**.")
                 else:
                     fu1, fu2 = st.columns([1.6, 1.4])
-                    flt_up_type = fu1.radio("Tampilkan:", ["Semua Site UP", "⚡ Hanya UP via Backup MBP", "🔌 Hanya UP Sendiri (PLN)"], horizontal=True, key="sihd_v18_upflt")
+                    flt_up_type = fu1.radio("Tampilkan:", ["Semua Site UP", "⚡ UP via Backup MBP", "🔌 UP Sendiri (PLN)"], horizontal=True, key="sihd_v20_upflt")
                     df_up_view = df_up_cmp.copy()
                     if "Backup MBP" in flt_up_type:
                         df_up_view = df_up_view[df_up_view["Penyebab_Code"] == "UP_BACKUP"]
                     elif "UP Sendiri" in flt_up_type:
                         df_up_view = df_up_view[df_up_view["Penyebab_Code"] == "UP_SENDIRI"]
 
-                    # Tombol 1-klik tutup otomatis di Tracking untuk site UP via Backup yang masih berstatus OTW/On-Site
-                    df_need_cl = df_up_cmp[df_up_cmp["Perlu_Close_Tracking"] == True]
+                    df_need_cl = df_up_cmp[df_up_cmp["Perlu_Close_Tracking"] == True] if not df_up_cmp.empty else pd.DataFrame()
                     if not df_need_cl.empty:
-                        with fu2:
-                            if st.button(f"✅ Tandai Clear/UP ({len(df_need_cl)} Site) di Tracking MBP", type="primary", use_container_width=True, key="btn_v18_close_up_tr"):
-                                now_f = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                orig_m = {str(r["Track_ID"]): r for _, r in df_mbp_cloud.iterrows()}
-                                batch_cl = []
-                                for _, r_cl in df_need_cl.iterrows():
-                                    base_r = orig_m.get(str(r_cl["Track_ID"]))
-                                    if base_r is None:
-                                        continue
-                                    ru = {c: _clean_cell_str(base_r.get(c)) for c in COLS_SIHD_MBP}
-                                    ru["Status_Site"] = "🟡 ON BACKUP MBP (UP)" if r_cl["Penyebab_Code"] == "UP_BACKUP" else "🟢 UP (PLN NORMAL)"
-                                    ru["Status_Pergerakan"] = "✅ Selesai / Clear"
-                                    ru["Status_Klarifikasi_HD"] = "🏁 Selesai Backup (Clear / UP)" if r_cl["Penyebab_Code"] == "UP_BACKUP" else "🟢 PLN Normal (Tidak Perlu Backup)"
-                                    ru["Waktu_Up"] = ru["Waktu_Up"] or now_f[:16]
-                                    ru["Durasi_Down"] = _calc_durasi_str(ru["Waktu_Down"], ru["Waktu_Up"]) if ru["Waktu_Down"] else ru["Durasi_Down"]
-                                    ru["Riwayat_Update"] = (ru["Riwayat_Update"] + f" ➔ [{now_f[11:16]}] Compare {sum_cmp['curr_label']}: {r_cl['Penyebab_UP']}").strip(" ➔")
-                                    ru["Updated_At"] = now_f
-                                    batch_cl.append(ru)
-                                if batch_cl and sihd_fast_batch_update(batch_cl):
-                                    st.session_state["sihd_flash_msg"] = f"🟢 {len(batch_cl)} site berhasil ditandai **Clear/UP** di Tracking MBP!"
-                                    st.rerun()
+                        if fu2.button(f"✅ Tandai Clear/UP ({len(df_need_cl)} Site) di Tracking", type="primary", use_container_width=True, key="btn_v20_close_up"):
+                            now_f = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            orig_m = {str(r["Track_ID"]): r for _, r in df_mbp_cloud.iterrows()}
+                            batch_cl = []
+                            for _, r_cl in df_need_cl.iterrows():
+                                base_r = orig_m.get(str(r_cl["Track_ID"]))
+                                if base_r is None: continue
+                                ru = {c: _clean_cell_str(base_r.get(c)) for c in COLS_SIHD_MBP}
+                                ru["Status_Site"] = "🟡 ON BACKUP MBP (UP)" if r_cl["Penyebab_Code"] == "UP_BACKUP" else "🟢 UP (PLN NORMAL)"
+                                ru["Status_Pergerakan"] = "✅ Selesai / Clear"
+                                ru["Status_Klarifikasi_HD"] = "🏁 Selesai Backup (Clear / UP)" if r_cl["Penyebab_Code"] == "UP_BACKUP" else "🟢 PLN Normal (Tidak Perlu Backup)"
+                                ru["Waktu_Up"] = ru["Waktu_Up"] or now_f[:16]
+                                ru["Riwayat_Update"] = (ru["Riwayat_Update"] + f" ➔ [{now_f[11:16]}] Compare {sum_cmp['curr_label']}: {r_cl['Penyebab_UP']}").strip(" ➔")
+                                ru["Updated_At"] = now_f
+                                batch_cl.append(ru)
+                            if batch_cl and sihd_fast_batch_update(batch_cl):
+                                st.session_state["sihd_flash_msg"] = f"🟢 {len(batch_cl)} site ditandai Clear/UP di Tracking!"
+                                st.rerun()
 
                     st.markdown(render_sihd_simple_compare_table(df_up_view, mode="UP"), unsafe_allow_html=True)
 
-            # SUB-2: SITE MASIH DOWN (STATUS COMPARE DENGAN TRACKING MBP)
-            with st_c2:
-                fm1, fm2 = st.columns([1.8, 1.2])
-                flt_md_type = fm1.radio("Filter Status Tracking:", ["Semua Masih Down", "🚐 Sedang Dibackup", "❌ Tidak Bisa Backup", "⚪ Belum Backup (Monitor)", "🆕 Baru Down"], horizontal=True, key="sihd_v18_mdflt")
-                cari_md = fm2.text_input("🔎 Cari Site ID / PIC:", placeholder="Cth: KSN069 / Pujianto", key="sihd_v18_mdq", label_visibility="collapsed")
+                # Tren Update Hari Ini (ringkas)
+                with st.expander(f"📈 Tren History Tarikan Hari Ini ({len(snaps_day)}x Update)", expanded=(len(snaps_day) >= 2)):
+                    trend_rows = []
+                    prev_c_t = None
+                    for sn in snaps_day:
+                        s_flt = [x for x in (sn.get("_sites") or []) if (pick_nop_cmp == "Semua NOP (Termasuk Kaltim)" or (pick_nop_cmp == "5 NOP KUT Kalimantan" and x.get("NOP") in SIHD_5_NOPS) or x.get("NOP", "").lower() == pick_nop_cmp.lower())]
+                        c_now = len(s_flt)
+                        diff_s = "-" if prev_c_t is None else (f"▼ -{prev_c_t - c_now}" if c_now < prev_c_t else (f"▲ +{c_now - prev_c_t}" if c_now > prev_c_t else "0"))
+                        trend_rows.append({"Update": sn["Label_Update"], "Jam": sn["Waktu_Update"][11:16], "Sumber": sn["Sumber_File"], "BTS Down": c_now, "Perubahan": diff_s})
+                        prev_c_t = c_now
+                    df_tr_v = pd.DataFrame(trend_rows)
+                    st.dataframe(df_tr_v, use_container_width=True, hide_index=True)
+                    if len(df_tr_v) >= 2:
+                        ui_line_chart(df_tr_v.set_index("Update")[["BTS Down"]], color=["#EF4444"], height=210)
+
+            # -------------------------------------------------------------
+            # SUB-4: DETAIL FLAT SITE DOWN (OPSIONAL — TIDAK MEMENUHI LAYAR UTAMA)
+            # -------------------------------------------------------------
+            with st_c4:
+                fm1, fm2, fm3 = st.columns([1.4, 1.0, 1.2])
+                flt_md_type = fm1.selectbox("Filter Status:", ["Semua Masih Down", "🚐 Sedang Dibackup", "❌ Tidak Bisa / Non-Power", "⚪ Belum Konfirmasi", "🆕 Baru Down"], key="sihd_v20_mdflt")
+                flt_md_rca = fm2.multiselect("RCA:", ["Power", "Transport", "Other"], default=[], placeholder="Semua RCA", key="sihd_v20_mdrca")
+                cari_md = fm3.text_input("🔎 Cari Site / PIC:", placeholder="KSN069 / Pujianto", key="sihd_v20_mdq")
 
                 df_md_view = df_curr_cmp.copy()
                 if "Sedang Dibackup" in flt_md_type:
                     df_md_view = df_md_view[df_md_view["Track_Code"] == "BACKUP"]
                 elif "Tidak Bisa" in flt_md_type:
-                    df_md_view = df_md_view[df_md_view["Track_Code"] == "NO_BACKUP"]
-                elif "Belum Backup" in flt_md_type:
+                    df_md_view = df_md_view[df_md_view["Track_Code"].isin(["NO_BACKUP", "NON_POWER"])]
+                elif "Belum Konfirmasi" in flt_md_type:
                     df_md_view = df_md_view[df_md_view["Track_Code"] == "NONE"]
                 elif "Baru Down" in flt_md_type:
                     df_md_view = df_md_view[df_md_view["Is_New"] == True]
+                if flt_md_rca:
+                    df_md_view = df_md_view[df_md_view["RCA"].isin(flt_md_rca)]
                 if cari_md.strip():
-                    q_l = cari_md.strip().lower()
+                    ql = cari_md.strip().lower()
                     df_md_view = df_md_view[
-                        df_md_view["Site_ID"].str.lower().str.contains(q_l, na=False)
-                        | df_md_view["Site_Name"].str.lower().str.contains(q_l, na=False)
-                        | df_md_view["PIC_Tracking"].str.lower().str.contains(q_l, na=False)
-                        | df_md_view["PIC_Web_Nama"].str.lower().str.contains(q_l, na=False)
+                        df_md_view["Site_ID"].str.lower().str.contains(ql, na=False)
+                        | df_md_view["Site_Name"].str.lower().str.contains(ql, na=False)
+                        | df_md_view["PIC_Tracking"].str.lower().str.contains(ql, na=False)
+                        | df_md_view["PIC_Web_Nama"].str.lower().str.contains(ql, na=False)
                     ]
                 st.markdown(render_sihd_simple_compare_table(df_md_view, mode="DOWN"), unsafe_allow_html=True)
-
-            # SUB-3: DROPDOWN SIMPEL — PILIH HANYA SITE YANG AKAN DIBACKUP / DIKLARIFIKASI!
-            with st_c3:
-                st.markdown("##### 🎯 Pilih Site dari Daftar Down untuk Masuk ke Tracking MBP / Klarifikasi HD")
-                st.caption("Tidak perlu input semua site down! Cukup pilih **1 atau beberapa site** yang benar-benar dibackup MBP, tidak bisa backup (beserta alasannya), atau dialihkan ke luar area terdampak.")
-
-                if df_curr_cmp.empty:
-                    st.info("Tidak ada site down pada filter saat ini.")
-                else:
-                    # Bangun pilihan dropdown yang informatif
-                    site_dd_map = {}
-                    site_dd_opts = []
-                    for _, rs in df_curr_cmp.iterrows():
-                        tag_tr = "✅[Sudah di Tracking]" if rs["Track_Code"] != "NONE" else "⚪"
-                        lb = f"{tag_tr} {rs['Site_ID']} — {rs['Site_Name'][:24]} ({rs['NOP']} · {rs['Site_Class']} · Aging {rs['Aging']} · PIC Web: {rs['PIC_Web_Nama']})"
-                        site_dd_map[lb] = rs
-                        site_dd_opts.append(lb)
-
-                    picked_lbls = st.multiselect("🗼 Pilih 1 atau Beberapa Site Down:", site_dd_opts, key="sihd_v18_pick_sites")
-                    if picked_lbls:
-                        first_row = site_dd_map[picked_lbls[0]]
-                        all_pic_names = [""] + sorted(df_mbp_master["Nama"].dropna().astype(str).unique().tolist()) if not df_mbp_master.empty else [""]
-                        def_pic_idx = all_pic_names.index(first_row["PIC_Web_Nama"]) if first_row["PIC_Web_Nama"] in all_pic_names else 0
-
-                        with st.container(border=True):
-                            dc1, dc2, dc3 = st.columns([1.4, 1.3, 1.3])
-                            pk_pic = dc1.selectbox("🚐 PIC MBP/CME (LongLat Homebase ➔ Antar Site):", all_pic_names, index=def_pic_idx, key="sihd_v18_pk_pic")
-                            pk_tpg = dc2.selectbox("📌 Tipe Penugasan:", SIHD_PENUGASAN_OPTS, key="sihd_v18_pk_tpg")
-                            pk_kl = dc3.selectbox("📋 Klarifikasi HD:", SIHD_KLARIFIKASI_OPTS, key="sihd_v18_pk_kl")
-
-                            dc4, dc5, dc6 = st.columns([1.3, 1.2, 1.5])
-                            pk_rsn = dc4.selectbox("💬 Reason HD:", SIHD_REASON_OPTS, key="sihd_v18_pk_rsn")
-                            pk_mv = dc5.selectbox("🚦 Pergerakan Tim:", MBP_MOVE_STATUS_OPTS, index=(5 if "tidak bisa" in pk_kl.lower() else 0), key="sihd_v18_pk_mv")
-                            pk_ket = dc6.text_input("📝 Keterangan Detail:", placeholder="Cth: Backup site 1 -> lanjut site 2 / jalan banjir tidak bisa tembus", key="sihd_v18_pk_ket")
-
-                            # Preview Otomatis Jarak (Homebase Tim -> Site 1 -> Site 2)
-                            if pk_pic:
-                                orig_pv = sihd_get_pic_current_origin(df_mbp_cloud, pk_pic, pick_tgl_cmp, mbp_info_map)
-                                meta_pv = orig_pv["pic_meta"]
-                                sid_first = first_row["Site_ID"]
-                                sm_f = site_master_all.get(sid_first, {})
-                                d_pv = haversine_km(orig_pv["lat"], orig_pv["lon"], sm_f.get("Lat"), sm_f.get("Lon")) if (orig_pv["lat"] is not None and sm_f.get("Lat") is not None) else None
-                                est_pv = f"{round(d_pv*1.35, 1)} km (ETA {_calc_eta_str(round(d_pv*1.35, 1))})" if d_pv is not None else "Koordinat site belum di Master"
-                                asal_txt = f"🔀 Antar-Site dari {orig_pv['prev_site_id']}" if orig_pv["tipe_asal"] == "ANTAR_SITE" else f"🏠 Homebase {orig_pv['asal_lbl']}"
-                                st.info(f"🧭 **{pk_pic}** ({meta_pv.get('ID_MBP','-')} / {meta_pv.get('Genset_Unit','-')}) | Asal: **{asal_txt}** ➔ **{sid_first}**: **{est_pv}** | Backup ke-{orig_pv['next_backup_ke']} hari ini")
-
-                            if st.button(f"🚀 SIMPAN {len(picked_lbls)} SITE KE TRACKING MBP (KILAT 1× BATCH)", type="primary", use_container_width=True, key="btn_v18_save_picked"):
-                                if not pk_pic:
-                                    st.error("⚠️ Pilih PIC MBP/CME terlebih dahulu!")
-                                else:
-                                    hd_nm = st.session_state.get("sihd_hd_name_aktif") or "Helpdesk"
-                                    now_c = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                    sim_tr = df_mbp_cloud.copy()
-                                    ins_list = []
-                                    is_no_b = ("tidak bisa" in pk_kl.lower()) or ("pln normal" in pk_kl.lower()) or ("antri" in pk_kl.lower())
-                                    for lb_p in picked_lbls:
-                                        rp = site_dd_map[lb_p]
-                                        sid_p = rp["Site_ID"]
-                                        sm_p = site_master_all.get(sid_p, {})
-                                        lt_s, ln_s = sm_p.get("Lat"), sm_p.get("Lon")
-                                        orig_p = sihd_get_pic_current_origin(sim_tr, pk_pic, pick_tgl_cmp, mbp_info_map)
-                                        mp = orig_p["pic_meta"]
-                                        dk = haversine_km(orig_p["lat"], orig_p["lon"], lt_s, ln_s) if (not is_no_b and orig_p["lat"] is not None and lt_s is not None) else None
-                                        ek = round(dk * 1.35, 1) if dk is not None else None
-                                        st_site_v = "🟢 UP (PLN NORMAL)" if "pln normal" in pk_kl.lower() else ("🟡 ON BACKUP MBP (UP)" if ("selesai" in pk_kl.lower() or "on site" in pk_mv.lower()) else "🔴 DOWN")
-                                        rec_n = {
-                                            "Track_ID": f"MBP-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{_pysecrets.token_hex(3)}",
-                                            "Tanggal_Event": pick_tgl_cmp,
-                                            "Timestamp": now_c,
-                                            "NOP": rp["NOP"],
-                                            "Sub_Cluster": mp.get("Sub_Cluster") or rp["TO_Cluster"] or "-",
-                                            "Shift": sihd_shift_default,
-                                            "Helpdesk_PIC": hd_nm,
-                                            "Tim_MBP": pk_pic,
-                                            "Role_Tim": mp.get("Role", "MBP"),
-                                            "ID_MBP": mp.get("ID_MBP", "-"),
-                                            "Unit_Genset_MBP": mp.get("Genset_Unit", "-"),
-                                            "Site_ID": sid_p,
-                                            "Site_Name": rp["Site_Name"] or sid_p,
-                                            "Status_Site": st_site_v,
-                                            "Status_Pergerakan": pk_mv,
-                                            "Status_Klarifikasi_HD": pk_kl,
-                                            "Reason_HD": pk_rsn,
-                                            "Tipe_Penugasan": pk_tpg,
-                                            "Backup_Ke": "0" if is_no_b else str(orig_p["next_backup_ke"]),
-                                            "Tipe_Asal": orig_p["tipe_asal"],
-                                            "Asal_Posisi_Tim": orig_p["asal_lbl"],
-                                            "Lat_Tim": f"{orig_p['lat']:.6f}" if orig_p["lat"] is not None else "",
-                                            "Lon_Tim": f"{orig_p['lon']:.6f}" if orig_p["lon"] is not None else "",
-                                            "Lat_Site": f"{lt_s:.6f}" if lt_s is not None else "",
-                                            "Lon_Site": f"{ln_s:.6f}" if ln_s is not None else "",
-                                            "Jarak_Lurus_km": str(dk) if dk is not None else "-",
-                                            "Est_Jalan_km": str(ek) if ek is not None else "-",
-                                            "Est_Waktu_Tempuh": _calc_eta_str(ek) if ek is not None else "-",
-                                            "Waktu_Down": rp["Waktu_Down"] or now_c[:16],
-                                            "Waktu_OnSite": now_c[:16] if "ON SITE" in pk_mv.upper() else "",
-                                            "Waktu_Up": now_c[:16] if ("UP" in st_site_v.upper() or "CLEAR" in pk_mv.upper()) else "",
-                                            "Durasi_Down": rp["Aging"] or "0 mnt",
-                                            "BBM_Liter": "-",
-                                            "Tiket_Incident": rp["Tiket_Incident"] or "-",
-                                            "Keterangan": pk_ket.strip() or rp["Remarks_Web"] or "-",
-                                            "Riwayat_Update": f"[{now_c[11:16]}] {pk_kl} · {orig_p['tipe_asal']} ({ek or '-'} km)",
-                                            "Updated_At": now_c
-                                        }
-                                        ins_list.append(rec_n)
-                                        sim_tr = pd.concat([sim_tr, pd.DataFrame([rec_n], columns=COLS_SIHD_MBP)], ignore_index=True)
-                                    if sihd_fast_append_rows(ins_list):
-                                        st.session_state["sihd_flash_msg"] = f"✅ **{len(ins_list)} site** disimpan ke Tracking MBP untuk **{pk_pic}** (otomatis hitung jarak HB ➔ Antar Site)!"
-                                        st.rerun()
-                                    else:
-                                        st.error("⚠️ Gagal menyimpan ke Google Sheets.")
-
-            # SUB-4: TREN HISTORY UPDATE HARI INI (MISAL 20 -> 10 -> 4)
-            with st_c4:
-                trend_rows = []
-                prev_cnt_t = None
-                for sn in snaps_day:
-                    s_flt = [x for x in (sn.get("_sites") or []) if (pick_nop_cmp == "Semua NOP (Termasuk Kaltim)" or (pick_nop_cmp == "5 NOP KUT Kalimantan" and x.get("NOP") in SIHD_5_NOPS) or x.get("NOP", "").lower() == pick_nop_cmp.lower())]
-                    c_now = len(s_flt)
-                    diff_s = "-" if prev_cnt_t is None else (f"▼ -{prev_cnt_t - c_now}" if c_now < prev_cnt_t else (f"▲ +{c_now - prev_cnt_t}" if c_now > prev_cnt_t else "0"))
-                    trend_rows.append({
-                        "Update": sn["Label_Update"],
-                        "Waktu": sn["Waktu_Update"][11:16],
-                        "Sumber File": sn["Sumber_File"],
-                        "HD": sn["HD_PIC"],
-                        "BTS Down (Filter)": c_now,
-                        "Perubahan": diff_s
-                    })
-                    prev_cnt_t = c_now
-                df_tr_v = pd.DataFrame(trend_rows)
-                st.dataframe(df_tr_v, use_container_width=True, hide_index=True)
-                if len(df_tr_v) >= 2:
-                    ui_line_chart(df_tr_v.set_index("Update")[["BTS Down (Filter)"]], color=["#EF4444"], height=240)
 
     # =====================================================================
     # TAB 2: TRACKING TIM MBP/CME (BULK UPDATE KILAT, PINDAH ANTAR SITE, DISPATCH MANUAL & PETA)
