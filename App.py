@@ -3709,50 +3709,80 @@ def sihd_match_web_pic(pic_raw, mbp_info_map):
                 return str(v["Nama"]), web_st, id_hit
     return clean_nm, web_st, id_hit
 
+def _sihd_format_pic_entry(val):
+    """Menormalisasi nilai PIC dari JSON (bisa string, dict, atau list) menjadi string standar."""
+    if val is None or (isinstance(val, float) and val != val):
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        pid = _clean_cell_str(val.get("id") or val.get("id_mbp") or val.get("mbp_id") or val.get("code"))
+        pnm = _clean_cell_str(val.get("name") or val.get("nama") or val.get("pic") or val.get("fme"))
+        pst = _clean_cell_str(val.get("status") or val.get("state"))
+        base = " - ".join([x for x in (pid, pnm) if x])
+        return f"{base} ({pst})" if (base and pst) else (base or pst)
+    return _clean_cell_str(val)
+
 def _sihd_extract_sitedown_from_records(raw_records):
-    """Menormalisasi list dict/DataFrame dari SiteDown_*.xls (XML/XLSX/CSV/Web) menjadi skema Site Down lengkap."""
+    """Menormalisasi list dict/DataFrame dari data.json (Web ENOM), SiteDown_*.xls (XML/XLSX/CSV) menjadi skema Site Down lengkap."""
     if not raw_records:
         return pd.DataFrame()
     df_in = pd.DataFrame(raw_records)
     if df_in.empty:
         return pd.DataFrame()
     cols = list(df_in.columns)
+    def _norm_c(c):
+        return re.sub(r"[^a-z0-9]+", "", str(c).strip().lower())
     def _fc(kws):
-        for kw in kws:
+        kws_l = [str(k).strip().lower() for k in kws]
+        kws_n = [_norm_c(k) for k in kws]
+        for kw in kws_l:
             for c in cols:
                 if kw == str(c).strip().lower():
                     return c
-        for kw in kws:
+        for kn in kws_n:
+            for c in cols:
+                if kn == _norm_c(c):
+                    return c
+        for kw in kws_l:
             for c in cols:
                 if kw in str(c).strip().lower():
                     return c
+        for kn in kws_n:
+            for c in cols:
+                if kn and kn in _norm_c(c):
+                    return c
         return None
 
-    c_sid  = _fc(["site id", "site_id", "siteid", "site", "ne_id", "id_site"])
-    c_snm  = _fc(["site name", "site_name", "sitename", "nama_site", "nama site"])
-    c_cls  = _fc(["site class", "site_class", "class"])
-    c_nop  = _fc(["nop", "area", "regional"])
-    c_sub  = _fc(["to", "sub_cluster", "cluster", "kabupaten", "subcluster"])
-    c_dt   = _fc(["occure time", "occur_time", "down_time", "waktu_down", "start_time", "down", "tanggal", "time", "created_at"])
-    c_age  = _fc(["aging", "durasi"])
-    c_rca  = _fc(["rca", "cause", "root cause"])
-    c_rem  = _fc(["remarks", "remark", "keterangan"])
-    c_tkt  = _fc(["ticket id", "ticket_id", "ticket", "tiket", "inc", "swfm", "no_tiket"])
-    c_alm  = _fc(["alarm name", "alarm_name", "alarm", "status", "event", "state"])
-    c_jpic = _fc(["jumlah pic", "jml pic"])
-    c_pic1 = _fc(["pic mbp 1", "pic_mbp_1", "pic", "mbp", "fme", "teknisi"])
-    c_pic2 = _fc(["pic mbp 2", "pic_mbp_2"])
-    c_pic3 = _fc(["pic mbp 3", "pic_mbp_3"])
+    c_sid  = _fc(["site id", "site_id", "siteid", "ne_id", "id_site", "sitecode", "site_code", "bts_id", "site", "id"])
+    c_snm  = _fc(["site name", "site_name", "sitename", "nama_site", "nama site", "ne_name", "bts_name", "name"])
+    c_cls  = _fc(["site class", "site_class", "siteclass", "class", "kelas", "priority"])
+    c_nop  = _fc(["nop", "nop_name", "area", "regional"])
+    c_sub  = _fc(["to", "to_name", "sub_cluster", "subcluster", "cluster", "kabupaten", "mc"])
+    c_dt   = _fc(["occure time", "occur_time", "occuretime", "occurtime", "down_time", "downtime", "waktu_down", "start_time", "starttime", "down_since", "tanggal", "time", "created_at"])
+    c_age  = _fc(["aging", "aging_hours", "aging_days", "durasi", "duration"])
+    c_rca  = _fc(["rca", "cause", "root_cause", "root cause", "category", "kategori"])
+    c_rem  = _fc(["remarks", "remark", "keterangan", "note", "notes", "reason", "alasan"])
+    c_tkt  = _fc(["ticket id", "ticket_id", "ticketid", "ticket", "tiket", "inc", "swfm", "no_tiket", "incident"])
+    c_alm  = _fc(["alarm name", "alarm_name", "alarmname", "alarm", "status", "event", "state"])
+    c_jpic = _fc(["jumlah pic", "jumlah_pic", "jml_pic", "pic_count", "total_pic"])
+    c_pic1 = _fc(["pic mbp 1", "pic_mbp_1", "picmbp1", "pic1", "pic_1", "mbp1", "pic_mbp", "pic", "mbp", "fme", "teknisi"])
+    c_pic2 = _fc(["pic mbp 2", "pic_mbp_2", "picmbp2", "pic2", "pic_2", "mbp2"])
+    c_pic3 = _fc(["pic mbp 3", "pic_mbp_3", "picmbp3", "pic3", "pic_3", "mbp3"])
+    c_pics = _fc(["pics", "pic_list", "mbp_list", "pic_mbp_list", "assigned_pics", "pic_array"])
     c_lat  = _fc(["lat", "latitude"])
-    c_lon  = _fc(["lon", "long", "longitude"])
+    c_lon  = _fc(["lon", "long", "longitude", "lng"])
 
     out = []
     seen = set()
     for _, rw in df_in.iterrows():
         raw_sid = _clean_cell_str(rw.get(c_sid)) if c_sid else ""
-        if not raw_sid:
+        if not raw_sid or not re.search(r"[A-Za-z]{2,4}\d{2,4}", raw_sid):
+            # Cari pola Site ID (cth: PLK001, SPT096, COH670) di kolom baris
             for v in rw.values:
-                m_s = re.search(r"([A-Z]{3}\d{3})", str(v or "").upper())
+                if isinstance(v, (dict, list)):
+                    continue
+                m_s = re.search(r"\b([A-Z]{3}\d{3})\b", str(v or "").upper())
                 if m_s:
                     raw_sid = m_s.group(1)
                     break
@@ -3772,9 +3802,21 @@ def _sihd_extract_sitedown_from_records(raw_records):
         except Exception:
             age_days = 0.0
 
-        p1 = _clean_cell_str(rw.get(c_pic1)) if c_pic1 else ""
-        p2 = _clean_cell_str(rw.get(c_pic2)) if c_pic2 else ""
-        p3 = _clean_cell_str(rw.get(c_pic3)) if c_pic3 else ""
+        p1 = _sihd_format_pic_entry(rw.get(c_pic1)) if c_pic1 else ""
+        p2 = _sihd_format_pic_entry(rw.get(c_pic2)) if c_pic2 else ""
+        p3 = _sihd_format_pic_entry(rw.get(c_pic3)) if c_pic3 else ""
+        # Jika JSON menyimpan daftar PIC dalam array (mis. "pics": [{...}, {...}])
+        if c_pics and isinstance(rw.get(c_pics), list):
+            plist = [_sihd_format_pic_entry(x) for x in rw.get(c_pics) if x]
+            if not p1 and len(plist) >= 1: p1 = plist[0]
+            if not p2 and len(plist) >= 2: p2 = plist[1]
+            if not p3 and len(plist) >= 3: p3 = plist[2]
+        elif c_pic1 and isinstance(rw.get(c_pic1), list):
+            plist = [_sihd_format_pic_entry(x) for x in rw.get(c_pic1) if x]
+            p1 = plist[0] if len(plist) >= 1 else ""
+            if not p2 and len(plist) >= 2: p2 = plist[1]
+            if not p3 and len(plist) >= 3: p3 = plist[2]
+
         alm_v = _clean_cell_str(rw.get(c_alm)) if c_alm else "DOWN"
         rem_v = _clean_cell_str(rw.get(c_rem)) if c_rem else ""
         rca_v = _clean_cell_str(rw.get(c_rca)) if c_rca else "-"
@@ -3801,21 +3843,90 @@ def _sihd_extract_sitedown_from_records(raw_records):
         })
     return pd.DataFrame(out)
 
+def _sihd_find_best_records_in_json(jd):
+    """Mencari secara rekursif daftar record Site Down di dalam struktur JSON apa pun (nested dict, list of dicts, dict-of-dicts, atau list-of-lists)."""
+    candidates = []
+
+    def _score_list(recs, path_str):
+        if not recs or not isinstance(recs, list):
+            return -1
+        sample = [x for x in recs[:25] if isinstance(x, dict)]
+        if not sample:
+            return -1
+        keys_joined = " ".join(str(k).lower() for d in sample[:5] for k in d.keys())
+        score = 0
+        # Skor tinggi jika punya kolom khas Site Down
+        for kw, w in (
+            ("site_id", 30), ("siteid", 30), ("site id", 30), ("site_name", 20), ("sitename", 20),
+            ("occure", 25), ("occur", 25), ("aging", 20), ("rca", 20), ("alarm", 20), ("ticket", 20),
+            ("site_class", 15), ("siteclass", 15), ("nop", 10), ("pic_mbp", 15)
+        ):
+            if kw in keys_joined:
+                score += w
+        # Bonus bila nama path mengindikasikan site down (penalti bila murni tabel PIC/MBP saja)
+        pl = path_str.lower()
+        if any(k in pl for k in ("down", "site", "alarm", "bts", "ne")):
+            score += 25
+        if any(k in pl for k in ("mbp_list", "pic_list", "pics", "users", "technician", "genset")) and "site" not in pl and "down" not in pl:
+            score -= 40
+        # Hitung berapa baris sampel mengandung pola Site ID (3 huruf + 3 angka)
+        sid_hits = 0
+        for d in sample[:15]:
+            vals_s = " ".join(str(v) for v in d.values() if not isinstance(v, (dict, list)))
+            if re.search(r"\b[A-Z]{3}\d{3}\b", vals_s.upper()):
+                sid_hits += 1
+        score += sid_hits * 8
+        if sid_hits == 0 and score < 30:
+            return -1
+        return score
+
+    def _walk(obj, path="root", depth=0):
+        if depth > 6:
+            return
+        if isinstance(obj, list) and obj:
+            if isinstance(obj[0], dict):
+                sc = _score_list(obj, path)
+                if sc > 0:
+                    candidates.append((sc, len(obj), path, obj))
+            elif isinstance(obj[0], list) and len(obj) >= 2 and all(isinstance(h, str) for h in obj[0][:6]):
+                # Array of arrays dengan baris 0 sebagai header
+                hdr = [str(h).strip() for h in obj[0]]
+                recs = [dict(zip(hdr, row)) for row in obj[1:] if isinstance(row, list)]
+                sc = _score_list(recs, path)
+                if sc > 0:
+                    candidates.append((sc, len(recs), path, recs))
+        elif isinstance(obj, dict):
+            # Cek apakah dict sendiri adalah peta { "SPT096": {...}, "PLK001": {...} }
+            vals = list(obj.values())
+            if len(vals) >= 2 and all(isinstance(v, dict) for v in vals[:min(10, len(vals))]):
+                dict_recs = []
+                for k_item, v_item in obj.items():
+                    if isinstance(v_item, dict):
+                        row_d = dict(v_item)
+                        if not any("site" in str(rk).lower() for rk in row_d.keys()):
+                            row_d["Site ID"] = str(k_item)
+                        dict_recs.append(row_d)
+                sc = _score_list(dict_recs, path)
+                if sc > 0:
+                    candidates.append((sc, len(dict_recs), path, dict_recs))
+            for k, v in obj.items():
+                if isinstance(v, (dict, list)):
+                    _walk(v, f"{path}.{k}", depth + 1)
+
+    _walk(jd)
+    if not candidates:
+        return [], ""
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return candidates[0][3], candidates[0][2]
+
 def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_master_all, df_mbp_master, mbp_info_map):
-    """Membandingkan daftar Site Down terbaru (SiteDown_*.xls / Web ENOM) dengan Live Board SiHD (SiHD_MBP_Tracking):
-    Mengembalikan:
-    - df_new: Site baru down (belum ada di Live Board pada tanggal tsb)
-    - df_still: Site masih down & sudah ada di Live Board (siap update cepat)
-    - df_recovered: Site yang sebelumnya aktif/down di Live Board tapi sudah HILANG dari file Site Down (kandidat sudah UP / PLN Normal!)
-    """
+    """Membandingkan daftar Site Down terbaru (SiteDown_*.xls / Web ENOM) dengan Live Board SiHD (SiHD_MBP_Tracking)."""
     live_sub = pd.DataFrame(columns=COLS_SIHD_MBP)
     if df_live is not None and not df_live.empty:
-        # Bandingkan dengan log pada tanggal event ATAU log aktif yang belum Clear/PLN Normal
         is_same_day = df_live["Tanggal_Event"].astype(str) == str(tanggal_event)
         is_still_open = ~df_live["Status_Site"].astype(str).str.upper().str.contains("PLN NORMAL") & ~df_live["Status_Pergerakan"].astype(str).str.lower().str.contains("selesai|clear|batal")
         live_sub = df_live[is_same_day | is_still_open].copy()
 
-    # Peta Live Board per Site_ID (ambil baris terbaru untuk tiap site)
     live_by_sid = {}
     if not live_sub.empty:
         live_sub_sorted = live_sub.sort_values(by=["Tanggal_Event", "Updated_At", "Timestamp"], ascending=True)
@@ -3841,7 +3952,6 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
             lt_s = r_d.get("Lat_Web") if pd.notna(r_d.get("Lat_Web")) else sm_hit.get("Lat")
             ln_s = r_d.get("Lon_Web") if pd.notna(r_d.get("Lon_Web")) else sm_hit.get("Lon")
 
-            # Cocokkan PIC MBP 1..3 dari web ENOM ke Master Data MBP Kalimantan
             pic1_nm, pic1_st, _ = sihd_match_web_pic(r_d.get("PIC_Web"), mbp_info_map)
             pic2_nm, _, _ = sihd_match_web_pic(r_d.get("PIC_Web_2"), mbp_info_map)
             pic3_nm, _, _ = sihd_match_web_pic(r_d.get("PIC_Web_3"), mbp_info_map)
@@ -3850,7 +3960,6 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
             near_pics = sihd_find_nearest_pics(lt_s, ln_s, nop_d, df_mbp_master, df_live, tanggal_event, mbp_info_map, top_n=1)
             rec_pic = pic1_nm if (pic1_nm and pic1_nm in all_pic_set) else (near_pics[0]["Nama"] if near_pics else (pic1_nm or ""))
 
-            # Hitung jarak dari posisi PIC rekomendasi (HB / Antar Site)
             jarak_info = "No Coord Site"
             if lt_s is not None and ln_s is not None and rec_pic:
                 orig_p = sihd_get_pic_current_origin(df_live, rec_pic, tanggal_event, mbp_info_map)
@@ -3860,15 +3969,12 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
             elif near_pics:
                 jarak_info = f"{near_pics[0]['Est_Jalan_km']} km ({near_pics[0]['Tipe_Asal']})"
 
-            # Default status berdasarkan status web (Backup Start / On the way / Standby)
             wst_l = pic1_st.lower()
             rem_w = _clean_cell_str(r_d.get("Remarks_Web"))
             rca_w = _clean_cell_str(r_d.get("RCA")) or "-"
             def_kl = SIHD_KLARIFIKASI_OPTS[0]
             def_rs = SIHD_REASON_OPTS[0]
-            if "backup" in wst_l:
-                def_kl = "✅ Bisa Backup (OTW / On-Site)"
-            elif "way" in wst_l:
+            if "backup" in wst_l or "way" in wst_l:
                 def_kl = "✅ Bisa Backup (OTW / On-Site)"
             elif any(k in rem_w.lower() for k in ("banjir", "nyebrang", "sungai")):
                 def_kl = "❌ Tidak Bisa Backup"
@@ -3885,11 +3991,9 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
                 still_rows.append({
                     "Track_ID": _clean_cell_str(rl.get("Track_ID")),
                     "Update": False,
-                    "Site_ID": sid,
-                    "Site_Name": snm_d,
+                    "Site_ID": sid, "Site_Name": snm_d,
                     "Site_Class": _clean_cell_str(r_d.get("Site_Class")) or "-",
-                    "NOP": nop_d,
-                    "RCA": rca_w,
+                    "NOP": nop_d, "RCA": rca_w,
                     "Aging_Web": _clean_cell_str(r_d.get("Aging_Fmt")) or "-",
                     "Web_PIC_Status": f"{pic1_nm or '-'} ({pic1_st or '-'})" if pic1_nm else "-",
                     "PIC_Live": _clean_cell_str(rl.get("Tim_MBP")),
@@ -3905,26 +4009,18 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
             else:
                 new_rows.append({
                     "Proses": True,
-                    "Site_ID": sid,
-                    "Site_Name": snm_d,
+                    "Site_ID": sid, "Site_Name": snm_d,
                     "Site_Class": _clean_cell_str(r_d.get("Site_Class")) or "-",
-                    "NOP": nop_d,
-                    "TO_Cluster": _clean_cell_str(r_d.get("Cluster_Web")) or "-",
-                    "RCA": rca_w,
-                    "Aging": _clean_cell_str(r_d.get("Aging_Fmt")) or "-",
+                    "NOP": nop_d, "TO_Cluster": _clean_cell_str(r_d.get("Cluster_Web")) or "-",
+                    "RCA": rca_w, "Aging": _clean_cell_str(r_d.get("Aging_Fmt")) or "-",
                     "Waktu_Down": _clean_cell_str(r_d.get("Waktu_Down")) or datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "Tiket_Incident": _clean_cell_str(r_d.get("Tiket_Incident")) or "-",
                     "Web_Status_PIC": pic1_st or ("No PIC" if not pic1_nm else "-"),
-                    "Info_Jarak_Auto": jarak_info,
-                    "PIC_MBP_CME": rec_pic,
-                    "PIC_Cadangan_2_3": pic_alt_txt,
-                    "Tipe_Penugasan": SIHD_PENUGASAN_OPTS[0],
-                    "Status_Klarifikasi_HD": def_kl,
-                    "Reason_HD": def_rs,
-                    "Keterangan": ket_init
+                    "Info_Jarak_Auto": jarak_info, "PIC_MBP_CME": rec_pic, "PIC_Cadangan_2_3": pic_alt_txt,
+                    "Tipe_Penugasan": SIHD_PENUGASAN_OPTS[0], "Status_Klarifikasi_HD": def_kl,
+                    "Reason_HD": def_rs, "Keterangan": ket_init
                 })
 
-    # Kandidat Sudah UP / Clear: ada di Live Board (masih DOWN / ON BACKUP / FLAPPING), tapi TIDAK ADA di file Site Down terbaru
     recov_rows = []
     if down_sids and live_by_sid:
         for sid_l, rl in live_by_sid.items():
@@ -3934,11 +4030,9 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
                 continue
             if sid_l not in down_sids:
                 recov_rows.append({
-                    "Auto_UP": True,
-                    "Track_ID": _clean_cell_str(rl.get("Track_ID")),
+                    "Auto_UP": True, "Track_ID": _clean_cell_str(rl.get("Track_ID")),
                     "Tanggal_Event": _clean_cell_str(rl.get("Tanggal_Event")),
-                    "NOP": _clean_cell_str(rl.get("NOP")),
-                    "Site_ID": sid_l,
+                    "NOP": _clean_cell_str(rl.get("NOP")), "Site_ID": sid_l,
                     "Site_Name": _clean_cell_str(rl.get("Site_Name")),
                     "Tim_MBP": _clean_cell_str(rl.get("Tim_MBP")),
                     "Status_Live_Saat_Ini": _clean_cell_str(rl.get("Status_Site")),
@@ -3949,17 +4043,120 @@ def sihd_compare_sitedown_with_liveboard(df_down, df_live, tanggal_event, site_m
 
     return pd.DataFrame(new_rows), pd.DataFrame(still_rows), pd.DataFrame(recov_rows)
 
-def sihd_fetch_enom_sitedown(base_url="https://mbpkalimantan.enomarea4.com/", username="enom", password="", custom_endpoint="", timeout=15):
-    """Auto-login ke portal mbpkalimantan.enomarea4.com dan tarik daftar Site Down (HTML table, JSON API, atau embedded JS)."""
+def sihd_fetch_enom_sitedown(base_url="https://mbpkalimantan.enomarea4.com/", username="enom", password="", custom_endpoint="https://mbpkalimantan.enomarea4.com/data.json", timeout=15):
+    """Auto-tarik daftar Site Down dari mbpkalimantan.enomarea4.com/data.json (Direct GET, Basic Auth, Form Login, JSON API, XML .xls & Recursive JSON Parser)."""
     base = str(base_url or "https://mbpkalimantan.enomarea4.com/").strip().rstrip("/")
-    diag = {"ok": False, "logged_in": False, "source_url": "", "message": "", "tried": []}
+    diag = {"ok": False, "logged_in": False, "source_url": "", "message": "", "tried": [], "preview": ""}
     sess = requests.Session()
     sess.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/json,*/*;q=0.8",
-        "Accept-Language": "id-ID,id;q=0.9,en;q=0.8"
+        "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
+        "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
+        "Referer": base + "/"
     })
 
+    def _safe_req(method, url, **kw):
+        kw.setdefault("timeout", timeout)
+        kw.setdefault("allow_redirects", True)
+        try:
+            return sess.request(method, url, **kw)
+        except requests.exceptions.SSLError:
+            kw["verify"] = False
+            return sess.request(method, url, **kw)
+
+    def _try_parse_response(resp, url_lbl):
+        ct = (resp.headers.get("Content-Type") or "").lower()
+        raw_b = getattr(resp, "content", b"") or b""
+        txt = (resp.text or "").lstrip("\ufeff").strip()
+
+        # 0. Excel XML SpreadsheetML (.xls) / XLSX langsung dari endpoint Export
+        if raw_b and (_is_spreadsheetml_xml(raw_b) or raw_b[:2] == b"PK" or "excel" in ct or "spreadsheet" in ct):
+            try:
+                df_xl = parse_excel_smart_header(raw_b, sheet_name=0, target_keywords=("site id", "site_id", "siteid", "site"))
+                if not df_xl.empty:
+                    df_p = _sihd_extract_sitedown_from_records(df_xl.to_dict(orient="records"))
+                    if not df_p.empty:
+                        return df_p, "Excel/XML"
+            except Exception:
+                pass
+
+        # 1. JSON response (Recursive Smart Finder — tangani semua bentuk struktur data.json!)
+        if "json" in ct or txt.startswith(("{", "[")):
+            try:
+                jd = json.loads(txt)
+                recs, jpath = _sihd_find_best_records_in_json(jd)
+                if recs:
+                    df_p = _sihd_extract_sitedown_from_records(recs)
+                    if not df_p.empty:
+                        return df_p, f"JSON ({jpath})"
+                # Simpan preview struktur JSON untuk diagnosa jika belum cocok
+                if isinstance(jd, dict):
+                    diag["preview"] = f"JSON Keys: {list(jd.keys())[:15]} | Snippet: {txt[:320]}"
+                else:
+                    diag["preview"] = f"JSON List len={len(jd)} | Snippet: {txt[:320]}"
+            except Exception as ej:
+                diag["preview"] = f"JSON Parse Err: {ej} | Snippet: {txt[:250]}"
+
+        # 2. HTML Tables via pandas.read_html
+        if "<table" in txt.lower():
+            try:
+                tbls = pd.read_html(BytesIO(txt.encode("utf-8", errors="ignore")))
+                for tb in tbls:
+                    if tb is not None and not tb.empty and len(tb.columns) >= 2:
+                        df_p = _sihd_extract_sitedown_from_records(tb.to_dict(orient="records"))
+                        if not df_p.empty:
+                            return df_p, "HTML Table"
+            except Exception:
+                pass
+
+        # 3. Embedded JSON array inside <script>
+        for m_js in re.finditer(r"\[\s*\{[^\]]{30,80000}\}\s*\]", txt):
+            try:
+                arr = json.loads(m_js.group(0))
+                recs, jpath = _sihd_find_best_records_in_json(arr)
+                if recs:
+                    df_p = _sihd_extract_sitedown_from_records(recs)
+                    if not df_p.empty:
+                        return df_p, f"Script JSON ({jpath})"
+            except Exception:
+                continue
+        if not diag["preview"] and txt:
+            diag["preview"] = f"HTTP {getattr(resp, 'status_code', '?')} ({ct}) | {txt[:280]}"
+        return pd.DataFrame(), ""
+
+    # Tentukan target endpoint utama (default: /data.json)
+    ce_raw = str(custom_endpoint or "").strip()
+    target_ep = (ce_raw if ce_raw.startswith("http") else urllib.parse.urljoin(base + "/", ce_raw)) if ce_raw else (base + "/data.json")
+
+    # LANGKAH 1: Coba langsung GET endpoint data.json (banyak dashboard static/cron tidak butuh cookie login, atau pakai Basic Auth!)
+    try:
+        r_dir = _safe_req("GET", target_ep, headers={"X-Requested-With": "XMLHttpRequest"})
+        diag["tried"].append(f"DIRECT GET {target_ep} [{r_dir.status_code}] ({len(r_dir.content)} B)")
+        if r_dir.status_code == 200:
+            df_hit, fmt_hit = _try_parse_response(r_dir, target_ep)
+            if not df_hit.empty:
+                diag["ok"] = True
+                diag["logged_in"] = True
+                diag["source_url"] = target_ep
+                diag["message"] = f"Berhasil menarik {len(df_hit)} Site Down via {fmt_hit} dari {target_ep}!"
+                return df_hit, diag
+        elif r_dir.status_code == 401 and username and password:
+            # Portal menggunakan HTTP Basic Auth!
+            sess.auth = (username, password)
+            r_ba = _safe_req("GET", target_ep, headers={"X-Requested-With": "XMLHttpRequest"})
+            diag["tried"].append(f"BASIC-AUTH GET {target_ep} [{r_ba.status_code}] ({len(r_ba.content)} B)")
+            if r_ba.status_code == 200:
+                df_hit, fmt_hit = _try_parse_response(r_ba, target_ep)
+                if not df_hit.empty:
+                    diag["ok"] = True
+                    diag["logged_in"] = True
+                    diag["source_url"] = target_ep
+                    diag["message"] = f"Berhasil menarik {len(df_hit)} Site Down (Basic Auth · {fmt_hit})!"
+                    return df_hit, diag
+    except Exception as e_dir:
+        diag["tried"].append(f"DIRECT GET {target_ep} ERR: {e_dir}")
+
+    # LANGKAH 2: Lakukan Login Portal terlebih dahulu (Form POST / CSRF / JSON Login / Basic Auth)
     def _extract_hidden_inputs(html_txt):
         payload = {}
         for m in re.finditer(r'<input[^>]+type=["\']hidden["\'][^>]*>', html_txt, flags=re.I):
@@ -3996,31 +4193,33 @@ def sihd_fetch_enom_sitedown(base_url="https://mbpkalimantan.enomarea4.com/", us
                     u_field = n_val
         return action_url, u_field, p_field
 
+    html_home = ""
     try:
-        r0 = sess.get(base + "/", timeout=timeout, allow_redirects=True)
+        r0 = _safe_req("GET", base + "/")
         diag["tried"].append(f"GET {r0.url} [{r0.status_code}]")
+        if r0.status_code == 401 and username and password:
+            sess.auth = (username, password)
+            r0 = _safe_req("GET", base + "/")
+            diag["tried"].append(f"BASIC-AUTH GET {r0.url} [{r0.status_code}]")
+        html_home = r0.text or ""
     except Exception as e_conn:
         diag["message"] = f"Tidak dapat terhubung ke {base}: {e_conn}"
         return pd.DataFrame(), diag
 
-    html_home = r0.text or ""
-    # Jika halaman utama adalah login, lakukan POST login
     if any(k in html_home.lower() for k in ('type="password"', "type='password'", "login", "sign in", "masuk")):
         act_url, u_fld, p_fld = _find_login_form(html_home, r0.url)
         hidden = _extract_hidden_inputs(html_home)
         form_data = dict(hidden)
         form_data[u_fld] = username
         form_data[p_fld] = password
-        # Sertakan alias umum bila form berbasis JS
-        if u_fld != "username" and "username" not in form_data:
-            form_data["username"] = username
-        if p_fld != "password" and "password" not in form_data:
-            form_data["password"] = password
+        for al_u in ("username", "user", "email"):
+            if al_u not in form_data and al_u == u_fld:
+                form_data[al_u] = username
         hdr_post = {"Referer": r0.url}
         if "_token" in hidden:
             hdr_post["X-CSRF-TOKEN"] = hidden["_token"]
         try:
-            r_log = sess.post(act_url, data=form_data, headers=hdr_post, timeout=timeout, allow_redirects=True)
+            r_log = _safe_req("POST", act_url, data=form_data, headers=hdr_post)
             diag["tried"].append(f"POST {act_url} [{r_log.status_code}] -> {r_log.url}")
             html_home = r_log.text or ""
             if r_log.status_code < 400 and ('type="password"' not in html_home.lower()):
@@ -4028,15 +4227,18 @@ def sihd_fetch_enom_sitedown(base_url="https://mbpkalimantan.enomarea4.com/", us
         except Exception as e_p:
             diag["tried"].append(f"POST {act_url} ERR: {e_p}")
 
-        # Jika belum login, coba endpoint API JSON login umum
         if not diag["logged_in"]:
-            for ep_l in ("/api/login", "/api/auth/login", "/auth/login", "/login"):
+            for ep_l in ("/login.php", "/auth.php", "/api/login", "/api/auth/login", "/login"):
                 try:
-                    rl2 = sess.post(base + ep_l, json={"username": username, "user": username, "email": username, "password": password}, timeout=10)
-                    diag["tried"].append(f"JSON POST {ep_l} [{rl2.status_code}]")
-                    if rl2.status_code < 400:
+                    rl2 = _safe_req("POST", base + ep_l, data={"username": username, "user": username, "password": password})
+                    diag["tried"].append(f"FORM POST {ep_l} [{rl2.status_code}]")
+                    if rl2.status_code < 400 and ('type="password"' not in (rl2.text or "").lower()):
+                        diag["logged_in"] = True
+                        break
+                    rl3 = _safe_req("POST", base + ep_l, json={"username": username, "user": username, "password": password})
+                    if rl3.status_code < 400:
                         try:
-                            jd = rl2.json()
+                            jd = rl3.json()
                             tok = jd.get("token") or jd.get("access_token") or (jd.get("data", {}) or {}).get("token")
                             if tok:
                                 sess.headers["Authorization"] = f"Bearer {tok}"
@@ -4049,103 +4251,37 @@ def sihd_fetch_enom_sitedown(base_url="https://mbpkalimantan.enomarea4.com/", us
     else:
         diag["logged_in"] = True
 
-    def _try_parse_response(resp, url_lbl):
-        ct = (resp.headers.get("Content-Type") or "").lower()
-        txt = resp.text or ""
-        # 1. JSON response
-        if "json" in ct or txt.lstrip().startswith(("{", "[")):
-            try:
-                jd = resp.json()
-                candidates = []
-                if isinstance(jd, list):
-                    candidates = jd
-                elif isinstance(jd, dict):
-                    for k_j in ("data", "sites", "site_down", "sitedown", "list_down", "rows", "items", "result", "records"):
-                        v_j = jd.get(k_j)
-                        if isinstance(v_j, list) and v_j:
-                            candidates = v_j
-                            break
-                        elif isinstance(v_j, dict):
-                            for sub_k in ("data", "rows", "items", "list"):
-                                if isinstance(v_j.get(sub_k), list) and v_j[sub_k]:
-                                    candidates = v_j[sub_k]
-                                    break
-                if candidates and isinstance(candidates[0], dict):
-                    df_p = _sihd_extract_sitedown_from_records(candidates)
-                    if not df_p.empty:
-                        return df_p
-            except Exception:
-                pass
-        # 2. HTML Tables via pandas.read_html
-        if "<table" in txt.lower():
-            try:
-                tbls = pd.read_html(BytesIO(txt.encode("utf-8", errors="ignore")))
-                for tb in tbls:
-                    if tb is not None and not tb.empty and len(tb.columns) >= 2:
-                        df_p = _sihd_extract_sitedown_from_records(tb.to_dict(orient="records"))
-                        if not df_p.empty:
-                            return df_p
-            except Exception:
-                pass
-        # 3. Embedded JSON array inside <script>
-        for m_js in re.finditer(r"\[\s*\{[^\]]{30,50000}\}\s*\]", txt):
-            try:
-                arr = json.loads(m_js.group(0))
-                if isinstance(arr, list) and arr and isinstance(arr[0], dict):
-                    df_p = _sihd_extract_sitedown_from_records(arr)
-                    if not df_p.empty:
-                        return df_p
-            except Exception:
-                continue
-        return pd.DataFrame()
-
-    # Kumpulkan daftar URL target: endpoint kustom + halaman saat ini + link yang ditemukan di HTML + endpoint standar
-    probe_urls = []
-    if custom_endpoint and str(custom_endpoint).strip():
-        ce = str(custom_endpoint).strip()
-        probe_urls.append(ce if ce.startswith("http") else urllib.parse.urljoin(base + "/", ce))
-
-    # Cek halaman hasil login dulu
-    class _FakeResp:
-        def __init__(self, text, headers):
-            self.text = text; self.headers = headers
-        def json(self):
-            return json.loads(self.text)
-    df_hit = _try_parse_response(_FakeResp(html_home, {"Content-Type": "text/html"}), base)
-    if not df_hit.empty:
-        diag["ok"] = True
-        diag["source_url"] = base
-        diag["message"] = f"Berhasil menarik {len(df_hit)} Site Down langsung dari portal!"
-        return df_hit, diag
-
-    # Temukan link/API di HTML yang mengandung kata down/site/dashboard/api
-    for m_lk in re.finditer(r'(?:href|url|fetch)\s*[=:(]\s*["\']([^"\']+(?:down|site|alarm|monitor|dashboard|api)[^"\']*)["\']', html_home, flags=re.I):
+    # LANGKAH 3: Tarik target_ep + endpoint data.json & kandidat lain sesudah login
+    probe_urls = [target_ep]
+    if (base + "/data.json") not in probe_urls:
+        probe_urls.append(base + "/data.json")
+    for m_lk in re.finditer(r'(?:href|url|fetch)\s*[=:(]\s*["\']([^"\']+(?:data\.json|down|site|export|xls|api)[^"\']*)["\']', html_home, flags=re.I):
         u_found = urllib.parse.urljoin(base + "/", m_lk.group(1))
         if u_found.startswith(base) and u_found not in probe_urls:
             probe_urls.append(u_found)
-
-    for std_ep in ("/site-down", "/sitedown", "/list-down", "/dashboard", "/monitoring", "/api/site-down", "/api/sitedown", "/api/sites/down", "/api/down", "/api/dashboard"):
+    for std_ep in ("/site-down", "/sitedown", "/api/sitedown", "/api/site-down"):
         u_std = base + std_ep
         if u_std not in probe_urls:
             probe_urls.append(u_std)
 
-    for u_try in probe_urls[:14]:
+    for u_try in probe_urls[:10]:
         try:
-            rr = sess.get(u_try, timeout=10, allow_redirects=True)
-            diag["tried"].append(f"GET {u_try} [{rr.status_code}]")
+            rr = _safe_req("GET", u_try, headers={"X-Requested-With": "XMLHttpRequest"})
+            diag["tried"].append(f"GET {u_try} [{rr.status_code}] ({len(rr.content)} B)")
             if rr.status_code < 400:
-                df_hit = _try_parse_response(rr, u_try)
+                df_hit, fmt_hit = _try_parse_response(rr, u_try)
                 if not df_hit.empty:
                     diag["ok"] = True
                     diag["source_url"] = u_try
-                    diag["message"] = f"Berhasil menarik {len(df_hit)} Site Down dari {u_try}"
+                    diag["message"] = f"Berhasil menarik {len(df_hit)} Site Down ({fmt_hit}) dari {u_try}!"
                     return df_hit, diag
-        except Exception:
-            continue
+        except Exception as e_g:
+            diag["tried"].append(f"GET {u_try} ERR: {e_g}")
 
     diag["message"] = (
-        "Koneksi ke portal selesai, namun tabel Site Down belum terbaca otomatis (kemungkinan portal merender data via JavaScript/DataTables dinamis atau membutuhkan endpoint API khusus). "
-        "Anda dapat mengisi kolom 'Endpoint API/URL Tabel' jika tahu link-nya, atau langsung copy-paste tabel dari web di tab Fallback Paste/Upload di bawah!"
+        "Belum berhasil membaca data Site Down dari endpoint tersebut. "
+        "Silakan buka expander '🔍 Detail Log & Preview Respon' di bawah lalu kirim screenshot/teksnya agar langsung dipetakan 100%, "
+        "atau gunakan Upload file `SiteDown_*.xls` / `data.json`."
     )
     return pd.DataFrame(), diag
 
@@ -13787,23 +13923,58 @@ elif menu == "🚨 SiHD (Pergerakan Tim)":
         with st.container(border=True):
             st.markdown("##### 📥 Tarik / Upload Update Site Down (`SiteDown_*.xls` dari `mbpkalimantan.enomarea4.com`)")
             st.caption("Tidak semua site di file masuk ke Tracking MBP — setiap upload disimpan sebagai **Snapshot Update #1, #2, dst.** lalu otomatis di-**compare** dengan Tracking MBP untuk mendeteksi mana yang **⚡ UP via Backup MBP** dan mana yang **🔌 UP Sendiri (PLN Nyala)**.")
-            tu1, tu2 = st.tabs(["📂 Upload File `SiteDown_*.xls` / `.xlsx` / `.csv`", "🌐 Tarik Online / Paste Web ENOM"])
+            tu1, tu2 = st.tabs(["🌐 Tarik Live `data.json` (1 Klik)", "📂 Upload `SiteDown_*.xls` / `data.json` & Paste"])
             with tu1:
+                with st.form("form_enom_pull_v18"):
+                    ew1, ew2, ew3 = st.columns([1.8, 1.0, 1.0])
+                    enom_url = ew1.text_input("URL Portal:", value=st.session_state.get("sihd_enom_url", "https://mbpkalimantan.enomarea4.com/"))
+                    enom_user = ew2.text_input("User:", value=st.session_state.get("sihd_enom_user", "enom"))
+                    enom_pass = ew3.text_input("Password:", value=st.session_state.get("sihd_enom_pass", "Huawei2026@"), type="password")
+                    ew4, ew5 = st.columns([2.2, 1.0])
+                    enom_ep = ew4.text_input("Endpoint Data JSON / Export:", value=st.session_state.get("sihd_enom_ep", "https://mbpkalimantan.enomarea4.com/data.json"))
+                    enom_tgl = ew5.date_input("Tanggal:", value=datetime.date.today())
+                    go_pull = st.form_submit_button("🔄 TARIK LIVE SITE DOWN (`data.json`) & COMPARE SEKARANG", type="primary", use_container_width=True)
+                if go_pull:
+                    st.session_state["sihd_enom_url"] = enom_url
+                    st.session_state["sihd_enom_user"] = enom_user
+                    st.session_state["sihd_enom_pass"] = enom_pass
+                    st.session_state["sihd_enom_ep"] = enom_ep
+                    with st.spinner("Menarik data.json dari mbpkalimantan.enomarea4.com..."):
+                        df_p_web, diag_w = sihd_fetch_enom_sitedown(enom_url, enom_user, enom_pass, custom_endpoint=enom_ep)
+                    if diag_w.get("ok") and not df_p_web.empty:
+                        snap_rec, _ = sihd_fast_save_snapshot(df_p_web, enom_tgl.strftime("%Y-%m-%d"), "Web ENOM data.json", st.session_state.get("sihd_hd_name_aktif", "HD"))
+                        st.session_state["sihd_active_tgl_cmp"] = enom_tgl.strftime("%Y-%m-%d")
+                        st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** berhasil ditarik live ({snap_rec['Total_Down_5NOP']} site di 5 NOP / {snap_rec['Total_Down_All']} total)!"
+                        st.rerun()
+                    else:
+                        st.warning(f"⚠️ {diag_w.get('message')}")
+                        with st.expander("🔍 Detail Log Koneksi & Preview Respon (Kirim ini jika masih gagal)", expanded=True):
+                            st.write("**Log Request:**", diag_w.get("tried", []))
+                            if diag_w.get("preview"):
+                                st.code(diag_w.get("preview"), language="text")
+
+            with tu2:
                 uc1, uc2, uc3 = st.columns([2.2, 1.0, 1.3])
-                up_sd_file = uc1.file_uploader("Upload file SiteDown:", type=["xls", "xlsx", "xml", "csv"], key="sihd_up_sd_v18", label_visibility="collapsed")
+                up_sd_file = uc1.file_uploader("Upload `SiteDown_*.xls` / `.xlsx` / `.csv` / `data.json`:", type=["xls", "xlsx", "xml", "csv", "json"], key="sihd_up_sd_v18", label_visibility="collapsed")
                 tgl_snap = uc2.date_input("Tanggal:", value=datetime.date.today(), key="sihd_tgl_snap_v18", label_visibility="collapsed")
-                if uc3.button("⚡ PROSES & COMPARE UPDATE", type="primary", use_container_width=True, key="btn_snap_upload_v18"):
+                if uc3.button("⚡ PROSES & COMPARE FILE", type="primary", use_container_width=True, key="btn_snap_upload_v18"):
                     if up_sd_file is None:
-                        st.warning("⚠️ Pilih file `SiteDown_*.xls` terlebih dahulu.")
+                        st.warning("⚠️ Pilih file `SiteDown_*.xls` atau `data.json` terlebih dahulu.")
                     else:
                         try:
-                            if up_sd_file.name.lower().endswith(".csv"):
+                            fn_low = up_sd_file.name.lower()
+                            if fn_low.endswith(".json"):
+                                jd_up = json.loads(up_sd_file.getvalue().decode("utf-8-sig", errors="ignore"))
+                                recs_j, _ = _sihd_find_best_records_in_json(jd_up)
+                                df_parsed_sd = _sihd_extract_sitedown_from_records(recs_j)
+                            elif fn_low.endswith(".csv"):
                                 raw_f = pd.read_csv(up_sd_file)
+                                df_parsed_sd = _sihd_extract_sitedown_from_records(raw_f.to_dict(orient="records"))
                             else:
                                 raw_f = parse_excel_smart_header(up_sd_file, sheet_name=0, target_keywords=("site id", "site_id", "siteid", "site"))
-                            df_parsed_sd = _sihd_extract_sitedown_from_records(raw_f.to_dict(orient="records"))
+                                df_parsed_sd = _sihd_extract_sitedown_from_records(raw_f.to_dict(orient="records"))
                             if df_parsed_sd.empty:
-                                st.warning("⚠️ Tidak ada kolom Site ID terbaca di file tersebut.")
+                                st.warning("⚠️ Tidak ada data Site Down valid terbaca di file tersebut.")
                             else:
                                 snap_rec, ok_cl = sihd_fast_save_snapshot(df_parsed_sd, tgl_snap.strftime("%Y-%m-%d"), up_sd_file.name, st.session_state.get("sihd_hd_name_aktif", "HD"))
                                 st.session_state["sihd_active_tgl_cmp"] = tgl_snap.strftime("%Y-%m-%d")
@@ -13811,30 +13982,6 @@ elif menu == "🚨 SiHD (Pergerakan Tim)":
                                 st.rerun()
                         except Exception as e_up:
                             st.error(f"Gagal membaca file: {e_up}")
-
-            with tu2:
-                with st.form("form_enom_pull_v18"):
-                    ew1, ew2, ew3 = st.columns([1.8, 1.0, 1.0])
-                    enom_url = ew1.text_input("URL Portal:", value=st.session_state.get("sihd_enom_url", "https://mbpkalimantan.enomarea4.com/"))
-                    enom_user = ew2.text_input("User:", value=st.session_state.get("sihd_enom_user", "enom"))
-                    enom_pass = ew3.text_input("Password:", value=st.session_state.get("sihd_enom_pass", "Huawei2026@"), type="password")
-                    ew4, ew5 = st.columns([2.2, 1.0])
-                    enom_ep = ew4.text_input("Endpoint Tabel / Export XLS (Opsional):", placeholder="Kosongkan untuk auto-detect atau isi link Export XLS")
-                    enom_tgl = ew5.date_input("Tanggal:", value=datetime.date.today())
-                    go_pull = st.form_submit_button("🔄 LOGIN & TARIK ONLINE SEKARANG", type="primary", use_container_width=True)
-                if go_pull:
-                    st.session_state["sihd_enom_url"] = enom_url
-                    st.session_state["sihd_enom_user"] = enom_user
-                    st.session_state["sihd_enom_pass"] = enom_pass
-                    with st.spinner("Menarik Site Down dari mbpkalimantan.enomarea4.com..."):
-                        df_p_web, diag_w = sihd_fetch_enom_sitedown(enom_url, enom_user, enom_pass, custom_endpoint=enom_ep)
-                    if diag_w.get("ok") and not df_p_web.empty:
-                        snap_rec, _ = sihd_fast_save_snapshot(df_p_web, enom_tgl.strftime("%Y-%m-%d"), "Web ENOM Live", st.session_state.get("sihd_hd_name_aktif", "HD"))
-                        st.session_state["sihd_active_tgl_cmp"] = enom_tgl.strftime("%Y-%m-%d")
-                        st.session_state["sihd_flash_msg"] = f"✅ **{snap_rec['Label_Update']}** berhasil ditarik online ({snap_rec['Total_Down_5NOP']} site di 5 NOP)!"
-                        st.rerun()
-                    else:
-                        st.warning(f"⚠️ {diag_w.get('message')}")
                 pasted_v18 = st.text_area("Atau Paste Cepat Tabel Site Down dari Browser (Ctrl+C ➔ Ctrl+V):", height=85, key="sihd_paste_v18")
                 if st.button("📋 Simpan Hasil Paste sebagai Update Snapshot", use_container_width=True, key="btn_paste_snap_v18"):
                     df_ps = sihd_parse_pasted_sitedown(pasted_v18)
