@@ -1,3 +1,21 @@
+# =====================================================================
+# SIDATA - pemutakhiran "Neural Command" (tampilan + kecepatan)
+# Tidak ada fitur, menu, kunci widget, sheet, atau alur yang diubah.
+# Perubahan (semuanya bisa dicari lewat kata "_ux_" / "ux-rcard"):
+#  1. Tema baru: aurora + grid + HUD, hanya animasi transform/opacity,
+#     tanpa @import font eksternal (sebelumnya menunda render CSS).
+#  2. Stale-dim dimatikan: layar tidak lagi memudar saat memproses,
+#     diganti pemindai tipis + lencana "SIDATA AI - MEMPROSES".
+#  3. Hasil Laporan: kartu laporan jadi st.fragment (_ux_laporan_card);
+#     detail & dokumentasi dimuat hanya saat toggle dibuka.
+#  4. Hard Akses: daftar PBU & galeri tampil 15 terbaru + tombol muat lagi.
+#  5. upload_image: foto dikecilkan dulu (_ux_shrink_photo) agar unggah
+#     dari HP lebih cepat; gagal -> memakai file asli.
+#  6. HP: tombol/isian besar (44-54px), tab bisa digeser, bilah atas
+#     menempel, overscroll dikunci agar tidak tarik-untuk-muat-ulang.
+# CATATAN KEAMANAN: file ini masih memuat kredensial tertanam (Cloudinary,
+# sandi admin/RTS/portal). Disarankan diputar ulang & dipindah ke st.secrets.
+# =====================================================================
 import datetime
 import pandas as pd
 import streamlit as st
@@ -69,18 +87,31 @@ import math as _math
 import numpy as _np
 from xml.sax.saxutils import escape as _xesc
 
+def _ux_fragment(fn):
+    """Bungkus fungsi sebagai st.fragment (Streamlit >= 1.37) agar klik di dalam kartu hanya memuat ulang kartu itu,
+    bukan seluruh halaman. Di Streamlit lama fungsi dijalankan biasa: hasil tampilan & data sama persis."""
+    _f = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
+    if _f is None:
+        return fn
+    try:
+        return _f(fn)
+    except Exception:
+        return fn
+
 UI_THEME = "auto"   # "auto" = ikuti tema Streamlit/perangkat | "light" | "dark"
 
-_PAL_LIGHT = dict(bg="#EEF2FA", card="#FFFFFF", card2="#F6F8FD", line="#DCE4F2", ink="#0B152C", muted="#52627E",
+_PAL_LIGHT = dict(bg="#E9F0FF", card="#FFFFFF", card2="#F2F6FF", line="#D3DEF4", ink="#0A1330", muted="#4B5C7E",
                   accent="#2563EB", cyan="#0891B2", emerald="#059669", purple="#7C3AED", gold="#C69214", gold2="#F5C84B",
                   ok="#059669", warn="#D97706", bad="#E11D48",
-                  btn1="#1D4ED8", btn2="#4F46E5", glow="rgba(37,99,235,.12)", gglow="rgba(198,146,20,.10)",
-                  shadow="0 2px 6px rgba(11,21,44,.05),0 14px 32px -12px rgba(15,23,42,.12)")
-_PAL_DARK = dict(bg="#060B18", card="#0F172A", card2="#16223C", line="#233354", ink="#F1F5FF", muted="#94A7CB",
-                 accent="#60A5FA", cyan="#22D3EE", emerald="#34D399", purple="#A78BFA", gold="#F0C84B", gold2="#FDE68A",
+                  btn1="#1D4ED8", btn2="#6D28D9", glow="rgba(37,99,235,.15)", gglow="rgba(124,58,237,.12)",
+                  grid="rgba(37,99,235,.05)", edge="rgba(37,99,235,.32)", neon="#06B6D4",
+                  shadow="0 1px 3px rgba(10,19,48,.06),0 14px 32px -14px rgba(37,60,140,.24)")
+_PAL_DARK = dict(bg="#050914", card="#0C1426", card2="#111C36", line="#1F3158", ink="#EAF2FF", muted="#8EA3CC",
+                 accent="#5EA9FF", cyan="#22D3EE", emerald="#34D399", purple="#B196FF", gold="#F0C84B", gold2="#FDE68A",
                  ok="#34D399", warn="#FBBF24", bad="#FB7185",
-                 btn1="#2563EB", btn2="#4F46E5", glow="rgba(56,189,248,.14)", gglow="rgba(167,139,250,.10)",
-                 shadow="0 4px 12px rgba(0,0,0,.45),0 18px 40px -14px rgba(0,0,0,.62)")
+                 btn1="#2563EB", btn2="#7C3AED", glow="rgba(34,211,238,.13)", gglow="rgba(139,92,246,.17)",
+                 grid="rgba(120,160,255,.05)", edge="rgba(94,169,255,.40)", neon="#22D3EE",
+                 shadow="0 1px 2px rgba(0,0,0,.5),0 18px 40px -16px rgba(0,0,0,.72)")
 
 def _theme_mode():
     """Tentukan palet. Kalau config.toml memaksa tema, ikuti; kalau tidak, ikuti mode gelap/terang perangkat."""
@@ -114,153 +145,168 @@ def _svg_style(mode):
 # ----------------------------------------------------------------------------
 _UX_CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 __ROOT__
-html,body,.stApp{font-family:'Plus Jakarta Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}
-.stApp{
-  background:
-    radial-gradient(920px 420px at 8% -6%,var(--ux-glow),transparent 68%),
-    radial-gradient(820px 380px at 94% -4%,var(--ux-gglow),transparent 68%),
-    radial-gradient(640px 320px at 50% 108%,rgba(14,165,233,.06),transparent 70%),
-    var(--ux-bg) !important;
-}
+/* ===== SIDATA "NEURAL COMMAND" — tema masa depan, ringan (hanya transform/opacity, tanpa blur/backdrop-filter, tanpa font eksternal) ===== */
+html,body,.stApp{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif;-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;text-rendering:optimizeLegibility}
+html,body,[data-testid="stAppViewContainer"],[data-testid="stMain"],section.main{overscroll-behavior-y:contain}
+button,a,input,select,textarea,summary,label{touch-action:manipulation}
+.stApp{background-color:var(--ux-bg) !important;
+  background-image:linear-gradient(var(--ux-grid) 1px,transparent 1px),linear-gradient(90deg,var(--ux-grid) 1px,transparent 1px);background-size:44px 44px}
+.stApp{isolation:isolate}
+.stApp::before{content:"";position:fixed;inset:-12% -8%;z-index:-1;pointer-events:none;will-change:transform;
+  background:radial-gradient(760px 440px at 8% 4%,var(--ux-glow),transparent 70%),radial-gradient(700px 420px at 92% 2%,var(--ux-gglow),transparent 70%),radial-gradient(620px 360px at 50% 104%,var(--ux-glow),transparent 72%);
+  animation:ux-aurora 38s ease-in-out infinite alternate}
+@keyframes ux-aurora{0%{transform:translate3d(0,0,0) scale(1)}100%{transform:translate3d(2.5%,2%,0) scale(1.06)}}
 
-/* --- buang elemen bawaan Streamlit yang mengganggu --- */
+/* --- bersihkan elemen bawaan Streamlit --- */
 #MainMenu,footer,header[data-testid="stHeader"],div[data-testid="stToolbar"],div[data-testid="stDecoration"],
 [data-testid="stSidebar"],[data-testid="collapsedControl"],[data-testid="stSidebarCollapsedControl"],[data-testid="stExpandSidebarButton"]{display:none !important}
 
-/* --- kanvas --- */
-[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{max-width:1300px !important;margin:0 auto !important;padding:.5rem 1.35rem 4rem !important}
+/* --- kanvas: lebih lega untuk admin di layar lebar --- */
+[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{max-width:min(1440px,96vw) !important;margin:0 auto !important;padding:.5rem 1.35rem 4rem !important}
+@media (min-width:1900px){[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{max-width:1680px !important}}
 
-/* --- indikator loading tipis (hanya saat skrip berjalan) --- */
-.stApp[data-test-script-state="running"]::after{content:"";position:fixed;left:0;top:0;height:3px;width:100%;z-index:99999;
-  background:linear-gradient(90deg,var(--ux-cyan),var(--ux-accent),var(--ux-purple),var(--ux-gold2));transform-origin:0 50%;animation:ux-run 1.05s ease-in-out infinite}
-@keyframes ux-run{0%{transform:scaleX(.05)}60%{transform:scaleX(.82)}100%{transform:scaleX(1);opacity:.2}}
-@keyframes ux-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-@keyframes ux-pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.75)}70%{box-shadow:0 0 0 9px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+/* --- indikator proses: pemindai tipis + lencana "AI memproses" (muncul hanya jika proses > 0,35 dtk) --- */
+.stApp[data-test-script-state="running"]::after{content:"";position:fixed;left:0;top:0;height:3px;width:100%;z-index:99999;pointer-events:none;
+  background:linear-gradient(90deg,transparent 0%,var(--ux-cyan) 30%,var(--ux-accent) 55%,var(--ux-purple) 80%,transparent 100%);will-change:transform;animation:ux-scan 1.05s cubic-bezier(.45,.05,.35,1) infinite}
+@keyframes ux-scan{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
+[data-testid="stAppViewContainer"]::after{content:"SIDATA AI · MEMPROSES";position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom,0px));z-index:99998;pointer-events:none;
+  padding:7px 13px;border-radius:99px;font:800 10.5px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.12em;color:var(--ux-cyan);
+  background:var(--ux-card);border:1px solid var(--ux-edge);box-shadow:var(--ux-shadow);opacity:0;transform:translateY(8px);transition:opacity .18s ease .4s,transform .18s ease .4s}
+.stApp[data-test-script-state="running"] [data-testid="stAppViewContainer"]::after{opacity:1;transform:none}
+/* tidak meredupkan layar saat memuat ulang (hilangkan efek "abu-abu" yang terasa lemot) */
+[data-stale="true"],[data-testid="stElementContainer"][data-stale="true"],.element-container[data-stale="true"]{opacity:1 !important;filter:none !important;transition:none !important}
+@keyframes ux-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes ux-pulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.7)}70%{box-shadow:0 0 0 8px rgba(52,211,153,0)}100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}}
+@keyframes ux-sheen{0%{transform:translateX(-120%)}60%,100%{transform:translateX(120%)}}
 
 /* --- tipografi --- */
 h1{font-weight:800 !important;letter-spacing:-.025em}
-h1::after{content:"";display:block;width:64px;height:3.5px;border-radius:99px;margin:10px 0 0;background:linear-gradient(90deg,var(--ux-accent),var(--ux-cyan),var(--ux-gold2))}
+h1::after{content:"";display:block;width:72px;height:3px;border-radius:99px;margin:10px 0 0;background:linear-gradient(90deg,var(--ux-cyan),var(--ux-accent),var(--ux-purple))}
 h1[style*="center"]::after{margin-left:auto;margin-right:auto}
 h2,h3,h4{font-weight:700 !important;letter-spacing:-.015em}
-hr{border:0 !important;height:1px !important;background:linear-gradient(90deg,transparent,var(--ux-line) 15%,var(--ux-line) 85%,transparent) !important;margin:1.35rem 0 !important}
+hr{border:0 !important;height:1px !important;background:linear-gradient(90deg,transparent,var(--ux-edge) 18%,var(--ux-edge) 82%,transparent) !important;margin:1.3rem 0 !important;opacity:.7}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 
-/* --- tombol eksekutif --- */
+/* --- tombol --- */
 div[data-testid="stButton"] button,div[data-testid="stFormSubmitButton"] button,div[data-testid="stDownloadButton"] button,a[data-testid="stLinkButton"]{
-  border-radius:12px !important;font-weight:700 !important;letter-spacing:.015em;transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease,filter .18s ease}
+  border-radius:12px !important;font-weight:700 !important;letter-spacing:.012em;transition:transform .15s ease,border-color .15s ease,filter .15s ease}
 button[kind="primary"],button[data-testid="stBaseButton-primary"],button[data-testid="stBaseButton-primaryFormSubmit"]{
-  background:linear-gradient(135deg,#1D4ED8 0%,#2563EB 52%,#4F46E5 100%) !important;color:#fff !important;border:1px solid rgba(255,255,255,.18) !important;
-  box-shadow:0 10px 22px -8px rgba(37,99,235,.6),inset 0 1px 0 rgba(255,255,255,.22) !important}
+  background:linear-gradient(135deg,var(--ux-btn1) 0%,var(--ux-btn2) 100%) !important;color:#fff !important;border:1px solid rgba(255,255,255,.22) !important;
+  box-shadow:0 8px 20px -8px var(--ux-accent),inset 0 1px 0 rgba(255,255,255,.28) !important}
 button[kind="secondary"],button[data-testid="stBaseButton-secondary"],button[data-testid="stBaseButton-secondaryFormSubmit"]{
-  background:var(--ux-card) !important;color:var(--ux-ink) !important;border:1.5px solid var(--ux-line) !important;box-shadow:0 2px 6px rgba(11,23,48,.05) !important}
+  background:var(--ux-card) !important;color:var(--ux-ink) !important;border:1.5px solid var(--ux-edge) !important;box-shadow:0 1px 3px rgba(5,10,30,.12) !important}
 div[data-testid="stButton"] button p,div[data-testid="stFormSubmitButton"] button p{color:inherit !important}
-button[kind="primary"]:hover,button[data-testid="stBaseButton-primary"]:hover{transform:translateY(-2px);filter:brightness(1.06);box-shadow:0 14px 26px -8px rgba(37,99,235,.68),inset 0 1px 0 rgba(255,255,255,.25) !important}
-button[kind="secondary"]:hover,button[data-testid="stBaseButton-secondary"]:hover{transform:translateY(-1.5px);border-color:var(--ux-accent) !important;box-shadow:0 10px 22px -10px rgba(37,99,235,.38) !important}
+@media (hover:hover){
+  button[kind="primary"]:hover,button[data-testid="stBaseButton-primary"]:hover{transform:translateY(-1.5px);filter:brightness(1.08)}
+  button[kind="secondary"]:hover,button[data-testid="stBaseButton-secondary"]:hover{transform:translateY(-1.5px);border-color:var(--ux-accent) !important}
+}
 button:active{transform:scale(.985) !important}
-button:disabled{opacity:.52 !important;filter:saturate(.5)}
+button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--ux-cyan) !important;outline-offset:2px}
+button:disabled{opacity:.5 !important;filter:saturate(.5)}
 
-/* --- input & select modern --- */
-div[data-baseweb="input"],div[data-baseweb="base-input"],div[data-baseweb="textarea"],div[data-baseweb="select"] > div{
-  background:var(--ux-card2) !important;border:1.5px solid var(--ux-line) !important;border-radius:12px !important;transition:border-color .16s ease,box-shadow .16s ease}
-div[data-baseweb="input"]:focus-within,div[data-baseweb="base-input"]:focus-within,div[data-baseweb="textarea"]:focus-within,div[data-baseweb="select"] > div:focus-within{
-  border-color:var(--ux-accent) !important;box-shadow:0 0 0 3.5px var(--ux-glow) !important}
-div[data-testid="stWidgetLabel"] p,div[data-testid="stWidgetLabel"] label{font-weight:700 !important;font-size:.87rem !important;color:var(--ux-ink)}
+/* --- input & select --- */
+div[data-baseweb="input"],div[data-baseweb="base-input"],div[data-baseweb="textarea"],div[data-baseweb="select"] > div,
+[data-testid="stTextInputRootElement"],[data-testid="stTextAreaRootElement"],[data-testid="stNumberInputContainer"],[data-testid="stDateInputField"],
+[data-testid="stSelectbox"] div:has(> input[role="combobox"]),[data-testid="stMultiSelect"] div:has(> input[role="combobox"]){
+  background:var(--ux-card2) !important;border:1.5px solid var(--ux-line) !important;border-radius:12px !important;transition:border-color .14s ease,box-shadow .14s ease}
+div[data-baseweb="input"]:focus-within,div[data-baseweb="base-input"]:focus-within,div[data-baseweb="textarea"]:focus-within,div[data-baseweb="select"] > div:focus-within,
+[data-testid="stTextInputRootElement"]:focus-within,[data-testid="stTextAreaRootElement"]:focus-within,[data-testid="stNumberInputContainer"]:focus-within,[data-testid="stDateInputField"]:focus-within,
+[data-testid="stSelectbox"] div:has(> input[role="combobox"]):focus-within,[data-testid="stMultiSelect"] div:has(> input[role="combobox"]):focus-within{
+  border-color:var(--ux-cyan) !important;box-shadow:0 0 0 3px var(--ux-glow) !important}
+div[data-testid="stWidgetLabel"] p,div[data-testid="stWidgetLabel"] label{font-weight:700 !important;font-size:.86rem !important;color:var(--ux-ink);letter-spacing:.005em}
 span[data-baseweb="tag"]{border-radius:8px !important;font-weight:700 !important}
 
-/* --- segmented pill navigation untuk horizontal st.radio (menghilangkan dot radio standar yang kaku) --- */
+/* --- navigasi pil (st.radio horizontal) --- */
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"]{
-  display:flex;flex-wrap:wrap;gap:6px;background:var(--ux-card2);padding:5px;border-radius:14px;border:1px solid var(--ux-line);box-shadow:inset 0 1px 2px rgba(0,0,0,.05)}
+  display:flex;flex-wrap:wrap;gap:5px;background:var(--ux-card2);padding:5px;border-radius:14px;border:1px solid var(--ux-line)}
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label{
-  margin:0 !important;padding:8px 15px !important;border-radius:10px !important;cursor:pointer;border:1px solid transparent;transition:all .18s ease}
+  margin:0 !important;padding:8px 14px !important;border-radius:10px !important;cursor:pointer;border:1px solid transparent;transition:background-color .14s ease,border-color .14s ease}
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label > div:first-child{display:none !important}
+div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label[data-testid="stRadioOption"] > div{display:flex !important}
+div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label[data-testid="stRadioOption"] > div > div:first-child{display:none !important}
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label:hover{background:var(--ux-card);border-color:var(--ux-line)}
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label:has(input:checked){
-  background:linear-gradient(135deg,#1D4ED8,#4F46E5) !important;color:#fff !important;border-color:rgba(255,255,255,.18) !important;
-  box-shadow:0 6px 16px -6px rgba(37,99,235,.65)}
+  background:linear-gradient(135deg,var(--ux-btn1),var(--ux-btn2)) !important;color:#fff !important;border-color:rgba(255,255,255,.22) !important;box-shadow:0 5px 14px -6px var(--ux-accent)}
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label:has(input:checked) p{color:#fff !important;font-weight:800 !important}
 div[data-testid="stRadio"] > div[role="radiogroup"][aria-orientation="horizontal"] label p{font-size:.84rem !important;font-weight:700 !important;margin:0 !important}
 
-/* --- tab elegan --- */
-.stTabs [data-baseweb="tab-list"]{gap:6px;border-bottom:1.5px solid var(--ux-line);padding-bottom:2px}
-.stTabs [data-baseweb="tab"]{font-weight:700;border-radius:11px 11px 0 0;padding:10px 18px;transition:all .16s ease}
-.stTabs [data-baseweb="tab"][aria-selected="true"]{color:var(--ux-accent) !important;background:var(--ux-card);box-shadow:0 -2px 10px -4px rgba(37,99,235,.2)}
-.stTabs [data-baseweb="tab-highlight"]{height:3.5px !important;border-radius:99px;background:linear-gradient(90deg,var(--ux-cyan),var(--ux-accent),var(--ux-purple)) !important}
+/* --- tab --- */
+[data-testid="stTabs"] [role="tablist"],.stTabs [data-baseweb="tab-list"]{gap:6px;border-bottom:1.5px solid var(--ux-line);padding-bottom:2px}
+[data-testid="stTabs"] [role="tab"],.stTabs [data-baseweb="tab"]{font-weight:700;border-radius:11px 11px 0 0;padding:10px 17px;transition:background-color .14s ease,color .14s ease}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"],.stTabs [data-baseweb="tab"][aria-selected="true"]{color:var(--ux-cyan) !important;background:var(--ux-card);box-shadow:inset 0 -3px 0 var(--ux-cyan)}
+.stTabs [data-baseweb="tab-highlight"],[data-testid="stTabs"] [role="tablist"] .react-aria-SelectionIndicator{display:none !important}
 
-/* --- expander, container border, alert, tabel --- */
-div[data-testid="stExpander"] details{border:1px solid var(--ux-line) !important;border-left:4px solid var(--ux-accent) !important;border-radius:15px !important;background:var(--ux-card) !important;box-shadow:var(--ux-shadow);margin-bottom:12px}
+/* --- expander, container, alert, tabel --- */
+div[data-testid="stExpander"] details{border:1px solid var(--ux-line) !important;border-left:3px solid var(--ux-cyan) !important;border-radius:15px !important;background:var(--ux-card) !important;box-shadow:var(--ux-shadow);margin-bottom:12px}
 div[data-testid="stExpander"] summary{font-weight:700 !important;padding:12px 16px}
 div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:16px !important;border-color:var(--ux-line) !important;background:var(--ux-card);box-shadow:var(--ux-shadow)}
 div[data-testid="stAlert"]{border-radius:14px !important;border-left-width:4px !important}
 div[data-testid="stDataFrame"],div[data-testid="stDataEditor"]{border-radius:14px;overflow:hidden;border:1px solid var(--ux-line);box-shadow:var(--ux-shadow)}
-section[data-testid="stFileUploaderDropzone"]{border-radius:14px !important;border:1.5px dashed var(--ux-accent) !important;background:var(--ux-card2) !important}
+section[data-testid="stFileUploaderDropzone"]{border-radius:14px !important;border:1.5px dashed var(--ux-cyan) !important;background:var(--ux-card2) !important}
 
-/* --- KPI MULTI-ACCENT (st.metric — tidak lagi monoton satu warna) --- */
+/* --- KPI (st.metric): tepi neon multi-warna --- */
 div[data-testid="stMetric"]{
   position:relative;overflow:hidden;background:linear-gradient(155deg,var(--ux-card) 0%,var(--ux-card2) 100%);
-  border:1px solid var(--ux-line);border-radius:16px;padding:15px 16px 13px 20px;box-shadow:var(--ux-shadow);
-  animation:ux-in .32s ease both;transition:transform .2s ease,box-shadow .2s ease;container-type:inline-size}
-div[data-testid="stMetric"]:hover{transform:translateY(-2px);box-shadow:0 16px 32px -14px rgba(37,99,235,.28)}
-div[data-testid="stMetric"]::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:linear-gradient(180deg,#3B82F6,#1D4ED8)}
-div[data-testid="stMetric"]::after{content:"";position:absolute;right:-18px;top:-18px;width:72px;height:72px;border-radius:50%;background:radial-gradient(circle,var(--ux-glow),transparent 70%);pointer-events:none}
+  border:1px solid var(--ux-line);border-radius:16px;padding:15px 16px 13px 20px;box-shadow:var(--ux-shadow);container-type:inline-size}
+div[data-testid="stMetric"]::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,var(--ux-cyan),var(--ux-accent))}
+div[data-testid="stMetric"]::after{content:"";position:absolute;right:-20px;top:-20px;width:78px;height:78px;border-radius:50%;background:radial-gradient(circle,var(--ux-glow),transparent 70%);pointer-events:none}
 div[data-testid="stHorizontalBlock"] > div:nth-child(6n+2) div[data-testid="stMetric"]::before{background:linear-gradient(180deg,#34D399,#059669)}
 div[data-testid="stHorizontalBlock"] > div:nth-child(6n+3) div[data-testid="stMetric"]::before{background:linear-gradient(180deg,#22D3EE,#0284C7)}
 div[data-testid="stHorizontalBlock"] > div:nth-child(6n+4) div[data-testid="stMetric"]::before{background:linear-gradient(180deg,#FBBF24,#D97706)}
 div[data-testid="stHorizontalBlock"] > div:nth-child(6n+5) div[data-testid="stMetric"]::before{background:linear-gradient(180deg,#FB7185,#E11D48)}
 div[data-testid="stHorizontalBlock"] > div:nth-child(6n+6) div[data-testid="stMetric"]::before{background:linear-gradient(180deg,#A78BFA,#7C3AED)}
-div[data-testid="stMetricLabel"] p{font-size:.73rem !important;font-weight:800 !important;text-transform:uppercase;letter-spacing:.055em;color:var(--ux-muted) !important}
+div[data-testid="stMetricLabel"] p{font-size:.72rem !important;font-weight:800 !important;text-transform:uppercase;letter-spacing:.07em;color:var(--ux-muted) !important}
 div[data-testid="stMetricValue"]{font-weight:800 !important;font-size:1.32rem !important;font-size:clamp(1.05rem,7.6cqw,1.72rem) !important;letter-spacing:-.02em;line-height:1.22;font-variant-numeric:tabular-nums}
 div[data-testid="stMetricValue"] > div{white-space:normal !important;overflow:visible !important;text-overflow:clip !important;word-break:normal !important;overflow-wrap:normal !important}
 
-/* --- kartu menu & portal login eksekutif --- */
+/* --- kartu menu & portal --- */
 .area-card,.login-box{
-  position:relative;overflow:hidden;
-  background:linear-gradient(160deg,var(--ux-card) 0%,var(--ux-card2) 100%);
-  border:1px solid var(--ux-line);border-top:4px solid var(--ux-accent);
-  border-radius:20px;padding:24px 20px;text-align:center;box-shadow:var(--ux-shadow);margin-bottom:12px;
-  transition:transform .22s ease,box-shadow .22s ease,border-color .22s ease;animation:ux-in .38s ease both}
-.area-card::after,.login-box::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(280px 120px at 50% 0%,rgba(56,189,248,.07),transparent 70%)}
-.area-card:hover,.login-box:hover{transform:translateY(-5px);border-color:var(--ux-accent);box-shadow:0 22px 44px -14px rgba(15,23,42,.32)}
-.ux-ico-medallion{
-  width:62px;height:62px;margin:0 auto 12px;border-radius:18px;display:flex;align-items:center;justify-content:center;
-  font-size:30px;background:linear-gradient(145deg,rgba(37,99,235,.14),rgba(14,165,233,.08));
-  border:1px solid rgba(56,189,248,.28);box-shadow:0 8px 18px -10px rgba(37,99,235,.45)}
-.login-title{color:var(--ux-ink);font-size:1.2rem;font-weight:800;margin-bottom:8px;letter-spacing:-.015em}
-.login-desc{color:var(--ux-muted);font-size:.87rem;line-height:1.58;margin-bottom:12px}
-.area-badge{display:inline-block;padding:4px 13px;border-radius:99px;font-weight:800;font-size:.70rem;letter-spacing:.08em;margin-bottom:10px;
-  background:rgba(37,99,235,.12);color:#2563EB;border:1px solid rgba(37,99,235,.45)}
-.ux-cmd-bar{
-  display:flex;align-items:center;justify-content:center;gap:10px;padding:10px 18px;border-radius:14px;
-  background:linear-gradient(135deg,#0B132B 0%,#162447 55%,#1B2A4E 100%);
-  border:1px solid rgba(56,189,248,.35);color:#F8FAFC;font-weight:800;font-size:.95rem;letter-spacing:.01em;
-  box-shadow:0 10px 24px -12px rgba(7,12,24,.6)}
-.ux-live-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#34D399;animation:ux-pulse 2s infinite;flex:0 0 auto}
-.footer-okta{text-align:center;padding:24px;margin-top:48px;color:var(--ux-muted);font-size:.9rem;border-top:1px solid var(--ux-line)}
-.footer-okta span{color:var(--ux-gold);font-weight:800;letter-spacing:1px}
+  position:relative;overflow:hidden;background:linear-gradient(160deg,var(--ux-card) 0%,var(--ux-card2) 100%);
+  border:1px solid var(--ux-line);border-top:4px solid var(--ux-accent);border-radius:20px;padding:22px 18px;text-align:center;box-shadow:var(--ux-shadow);margin-bottom:10px;
+  transition:transform .18s ease,border-color .18s ease;animation:ux-in .3s ease both}
+.area-card::after,.login-box::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(260px 110px at 50% 0%,var(--ux-glow),transparent 72%)}
+@media (hover:hover){.area-card:hover,.login-box:hover{transform:translateY(-3px);border-color:var(--ux-edge)}}
+.ux-ico-medallion{width:60px;height:60px;margin:0 auto 12px;border-radius:18px;display:flex;align-items:center;justify-content:center;font-size:29px;
+  background:linear-gradient(145deg,var(--ux-glow),var(--ux-gglow));border:1px solid var(--ux-edge)}
+.login-title{color:var(--ux-ink);font-size:1.15rem;font-weight:800;margin-bottom:7px;letter-spacing:-.015em}
+.login-desc{color:var(--ux-muted);font-size:.86rem;line-height:1.55;margin-bottom:10px}
+.area-badge{display:inline-block;padding:4px 12px;border-radius:99px;font-weight:800;font-size:.68rem;letter-spacing:.09em;margin-bottom:9px;
+  background:var(--ux-glow);color:var(--ux-accent);border:1px solid var(--ux-edge);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+/* portal login: kartu + tombol/isian menyatu dalam satu panel, tinggi sejajar */
+div[data-testid="stHorizontalBlock"]:has(.login-box) > div[data-testid="stColumn"],div[data-testid="stHorizontalBlock"]:has(.login-box) > div[data-testid="column"]{
+  background:var(--ux-card);border:1px solid var(--ux-line);border-radius:22px;overflow:hidden;box-shadow:var(--ux-shadow);padding:0 0 12px}
+div[data-testid="stHorizontalBlock"]:has(.login-box) > div > div[data-testid="stVerticalBlock"]{gap:.55rem;padding:0 14px}
+div[data-testid="stHorizontalBlock"]:has(.login-box) .login-box{margin:0 -14px 4px;border:0;border-top:4px solid var(--ux-accent);border-radius:0;box-shadow:none;background:linear-gradient(180deg,var(--ux-card2),var(--ux-card))}
 
-/* --- HERO COMMAND CENTER --- */
-.ux-hero{
-  position:relative;overflow:hidden;border-radius:24px;padding:28px 28px 24px;margin:6px 0 22px;color:#EAF0FF;text-align:center;
-  background:
-    radial-gradient(600px 240px at 88% -15%,rgba(56,189,248,.22),transparent 65%),
-    radial-gradient(520px 240px at 8% 115%,rgba(168,85,247,.20),transparent 65%),
-    linear-gradient(135deg,#060B18 0%,#0F2250 52%,#0B1328 100%);
-  border:1px solid rgba(96,165,250,.32);
-  box-shadow:0 24px 54px -18px rgba(4,9,22,.72),inset 0 1px 0 rgba(255,255,255,.10);animation:ux-in .42s ease both}
-.ux-hero::before{
-  content:"";position:absolute;inset:0;pointer-events:none;opacity:.22;
-  background-image:radial-gradient(rgba(148,163,184,.5) 1px,transparent 1px);background-size:22px 22px}
-.ux-hero > *{position:relative}
-.ux-kicker{display:inline-flex;align-items:center;gap:8px;padding:5px 15px;border-radius:99px;font-size:.71rem;font-weight:800;letter-spacing:.1em;
-  color:#BAE6FD;background:rgba(56,189,248,.14);border:1px solid rgba(56,189,248,.42);text-transform:uppercase}
-.ux-hero-title{font-size:clamp(1.5rem,3.1vw,2.25rem);font-weight:800;letter-spacing:-.025em;margin:13px 0 6px;color:#FFFFFF}
-.ux-hero-sub{margin:0 auto;max-width:680px;font-size:.93rem;line-height:1.6;color:#C7D4EE}
+/* --- bilah komando halaman dalam (HUD) --- */
+.ux-cmd-bar{display:flex;align-items:center;justify-content:center;gap:10px;padding:10px 18px;border-radius:14px;
+  background:linear-gradient(135deg,#070D1F 0%,#0F1D45 55%,#14234F 100%);border:1px solid var(--ux-edge);color:#F1F6FF;font-weight:800;font-size:.9rem;letter-spacing:.04em;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;box-shadow:0 8px 22px -12px rgba(5,10,30,.7);margin-bottom:16px}
+.ux-live-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#34D399;animation:ux-pulse 2s infinite;flex:0 0 auto}
+.footer-okta{text-align:center;padding:24px;margin-top:48px;color:var(--ux-muted);font-size:.88rem;border-top:1px solid var(--ux-line)}
+.footer-okta span{color:var(--ux-gold);font-weight:800;letter-spacing:1px}
+/* bilah atas menempel saat scroll (web & HP): kembali / keluar selalu terjangkau */
+div[data-testid="stLayoutWrapper"]:has(> div[data-testid="stHorizontalBlock"] .st-key-btn_back_main),
+div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main){position:sticky;top:0;z-index:60;background:var(--ux-bg);background:color-mix(in srgb,var(--ux-bg) 94%,transparent)}
+div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main){padding:8px 0 4px;margin-bottom:4px;border-bottom:1px solid var(--ux-line)}
+
+/* --- HERO "AI COMMAND CENTER" --- */
+.ux-hero{position:relative;overflow:hidden;border-radius:24px;padding:28px 28px 24px;margin:6px 0 20px;color:#EAF0FF;text-align:center;
+  background:radial-gradient(560px 230px at 90% -18%,rgba(34,211,238,.26),transparent 66%),radial-gradient(520px 230px at 6% 118%,rgba(139,92,246,.26),transparent 66%),linear-gradient(135deg,#050914 0%,#0E1F4D 55%,#0A1228 100%);
+  border:1px solid var(--ux-edge);box-shadow:0 22px 50px -20px rgba(4,9,24,.8),inset 0 1px 0 rgba(255,255,255,.10);animation:ux-in .36s ease both}
+.ux-hero::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:.2;background-image:radial-gradient(rgba(148,185,255,.6) 1px,transparent 1px);background-size:22px 22px}
+.ux-hero::after{content:"";position:absolute;top:0;bottom:0;left:0;width:45%;pointer-events:none;will-change:transform;
+  background:linear-gradient(100deg,transparent,rgba(125,211,252,.10),transparent);animation:ux-sheen 7s ease-in-out infinite}
+.ux-hero > *{position:relative;z-index:1}
+.ux-kicker{display:inline-flex;align-items:center;gap:8px;padding:5px 14px;border-radius:99px;font-size:.68rem;font-weight:800;letter-spacing:.11em;
+  color:#BAE6FD;background:rgba(34,211,238,.12);border:1px solid rgba(34,211,238,.42);text-transform:uppercase;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.ux-hero .ux-hero-title{font-size:clamp(1.45rem,3vw,2.2rem);font-weight:800;letter-spacing:-.025em;margin:13px 0 6px;color:#FFFFFF}
+.ux-hero p.ux-hero-sub{margin:0 auto;max-width:700px;font-size:.93rem;line-height:1.6;color:#C7D4EE;text-align:center}
 .ux-stats{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-top:20px}
-.ux-stat{min-width:125px;flex:1 1 125px;max-width:210px;padding:13px 15px;border-radius:16px;
-  background:rgba(255,255,255,.07);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.14);transition:transform .2s ease}
-.ux-stat:hover{transform:translateY(-2px);border-color:rgba(56,189,248,.45)}
+.ux-stat{min-width:125px;flex:1 1 125px;max-width:215px;padding:13px 15px;border-radius:16px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14)}
 .ux-stat b{display:block;font-size:1.5rem;font-weight:800;color:#FFFFFF;line-height:1.12;font-variant-numeric:tabular-nums}
-.ux-stat span{display:block;margin-top:4px;font-size:.69rem;font-weight:700;letter-spacing:.065em;text-transform:uppercase;color:#A5B8DF}
+.ux-stat span{display:block;margin-top:4px;font-size:.68rem;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:#A5B8DF}
 .ux-split{display:flex;height:9px;border-radius:99px;overflow:hidden;margin:18px auto 8px;max-width:580px;background:rgba(255,255,255,.12)}
 .ux-split i{display:block;height:100%}
 .ux-legend{display:flex;flex-wrap:wrap;justify-content:center;gap:6px 16px;font-size:.75rem;color:#C7D4EE}
@@ -284,12 +330,21 @@ img.ux-chart{display:block;width:100%;height:auto;border-radius:12px}
 .ux-plegend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:.82rem;font-weight:600;color:var(--ux-ink)}
 .ux-plegend em{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px;font-style:normal}
 
+/* --- kartu laporan (Hasil Laporan) --- */
+.ux-rcard{padding:16px 18px;border-radius:14px;background:var(--ux-card);border:1px solid var(--ux-line);border-left:6px solid var(--ux-accent);box-shadow:var(--ux-shadow);margin-bottom:10px}
+.ux-rcard-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.ux-rcard-top h3{margin:0;padding:0;font-size:1.2rem;font-weight:800}
+.ux-rcard-date{font-size:.76rem;font-weight:700;color:#fff;padding:4px 11px;border-radius:99px}
+.ux-rcard-meta{display:flex;flex-wrap:wrap;gap:8px;font-size:.88rem}
+.ux-rcard-meta span{background:var(--ux-card2);border:1px solid var(--ux-line);padding:4px 10px;border-radius:8px}
+.ux-rcard-stat{border-top:1px dashed var(--ux-line);padding-top:8px;margin-top:10px;font-size:.9rem}
+
 /* --- saklar tampilan Web | HP --- */
 .st-key-view_switch{display:flex;justify-content:flex-end;padding:8px 0 2px}
 .st-key-view_switch div[role="radiogroup"]{display:inline-flex !important;gap:2px !important;background:var(--ux-card2) !important;padding:3px !important;border-radius:99px !important;border:1px solid var(--ux-line) !important}
 .st-key-view_switch div[role="radiogroup"] label{margin:0 !important;padding:5px 15px !important;border-radius:99px !important;cursor:pointer;border:0 !important}
 .st-key-view_switch div[role="radiogroup"] label > div:first-child{display:none !important}
-.st-key-view_switch div[role="radiogroup"] label:has(input:checked){background:linear-gradient(135deg,#1D4ED8,#4F46E5) !important;box-shadow:0 2px 8px rgba(37,99,235,.4)}
+.st-key-view_switch div[role="radiogroup"] label:has(input:checked){background:linear-gradient(135deg,var(--ux-btn1),var(--ux-btn2)) !important;box-shadow:0 2px 8px rgba(37,99,235,.4)}
 .st-key-view_switch div[role="radiogroup"] label:has(input:checked) p{color:#fff !important}
 .st-key-view_switch div[role="radiogroup"] label p{font-size:.8rem !important;font-weight:800 !important;margin:0 !important}
 
@@ -303,12 +358,16 @@ img.ux-chart{display:block;width:100%;height:auto;border-radius:12px}
 # ----------------------------------------------------------------------------
 _UX_CSS_HP = """
 <style>
-.stApp{background:var(--ux-bg) !important}
-[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{max-width:480px !important;padding:.3rem .8rem 5rem !important;background:var(--ux-bg)}
-@media (min-width:700px){[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{min-height:100vh;box-shadow:0 0 0 1px var(--ux-line),0 24px 60px rgba(11,23,48,.14)}}
-.st-key-view_switch{justify-content:stretch}
-.st-key-view_switch div[role="radiogroup"]{display:flex;width:100%}
-.st-key-view_switch div[role="radiogroup"] label{flex:1;justify-content:center;padding:10px 0 !important}
+.stApp{background-image:none !important}
+.stApp::before{animation:none !important;will-change:auto}
+.ux-hero::after{display:none}
+[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{max-width:480px !important;padding:.3rem .8rem calc(5rem + env(safe-area-inset-bottom,0px)) !important;background:var(--ux-bg)}
+@media (min-width:700px){[data-testid="stMainBlockContainer"],.stMainBlockContainer,.main .block-container{min-height:100vh;box-shadow:0 0 0 1px var(--ux-line),0 24px 60px rgba(11,23,48,.16)}}
+.st-key-view_switch{display:block !important}
+.st-key-view_switch > div,.st-key-view_switch [data-testid="stRadio"]{width:100% !important}
+.st-key-view_switch div[role="radiogroup"]{display:flex !important;flex-direction:row !important;flex-wrap:nowrap !important;width:100%}
+.st-key-view_switch div[role="radiogroup"] > label,.st-key-view_switch div[role="radiogroup"] > div{flex:1 1 0;min-width:0}
+.st-key-view_switch div[role="radiogroup"] label{display:flex !important;flex-direction:row !important;align-items:center;justify-content:center;width:100%;padding:10px 0 !important}
 
 /* kolom ditumpuk; 4 kolom (kartu menu, lat/long) -> 2x2; deretan metrik -> 2 per baris */
 div[data-testid="stHorizontalBlock"]{flex-direction:row !important;flex-wrap:wrap !important;gap:.6rem !important}
@@ -317,49 +376,65 @@ div[data-testid="stHorizontalBlock"]:has(> div:nth-child(4):last-child) > div[da
 div[data-testid="stHorizontalBlock"]:has(> div:nth-child(4):last-child) > div[data-testid="column"],
 div[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) > div[data-testid="stColumn"],
 div[data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) > div[data-testid="column"]{flex:1 1 calc(50% - .3rem) !important;width:calc(50% - .3rem) !important;min-width:calc(50% - .3rem) !important}
+/* panel login: satu kartu per baris agar tombol & isian sandi besar dan tidak salah tekan */
+div[data-testid="stHorizontalBlock"]:has(.login-box.login-box.login-box) > div[data-testid="stColumn"],div[data-testid="stHorizontalBlock"]:has(.login-box.login-box.login-box) > div[data-testid="column"]{flex:1 1 100% !important;width:100% !important;min-width:100% !important}
 
-/* baris navigasi atas halaman dalam: judul di atas, tombol Kembali & Keluar sebaris, menempel saat scroll */
-div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main){display:grid !important;grid-template-columns:1fr 1fr;gap:.5rem !important;position:sticky;top:0;z-index:60;background:var(--ux-bg);padding:8px 0 6px;margin-bottom:6px}
+/* bilah atas halaman dalam: judul di atas, Kembali & Keluar sebaris, menempel saat scroll */
+div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main){display:grid !important;grid-template-columns:1fr 1fr;gap:.5rem !important;padding:8px 0 6px;margin-bottom:6px}
 div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main) > div{width:100% !important;min-width:0 !important}
 div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main) > div:nth-child(2){grid-column:1 / -1;order:-1}
+.ux-cmd-bar{font-size:.82rem;padding:9px 12px;flex-wrap:nowrap;overflow:hidden;white-space:nowrap}
+.ux-cmd-bar > span:nth-child(2),.ux-cmd-bar > span:nth-child(3){display:none}
+.ux-cmd-bar > span:nth-child(4){overflow:hidden;text-overflow:ellipsis;min-width:0}
 
 /* tipografi & kartu */
-h1{font-size:1.45rem !important;line-height:1.25 !important}
-h2{font-size:1.2rem !important} h3{font-size:1.05rem !important} h4{font-size:1rem !important}
-.area-card,.login-box{padding:20px 16px;border-radius:18px}
-.login-title{font-size:1.1rem} .login-desc{font-size:.84rem}
-.ux-hero{padding:22px 16px 18px;border-radius:20px}
+h1{font-size:1.4rem !important;line-height:1.25 !important}
+h2{font-size:1.18rem !important} h3{font-size:1.04rem !important} h4{font-size:1rem !important}
+.area-card,.login-box{padding:18px 14px;border-radius:18px}
+.login-title{font-size:1.08rem} .login-desc{font-size:.84rem}
+.ux-hero{padding:22px 14px 18px;border-radius:20px}
+.ux-kicker{border-radius:14px;letter-spacing:.06em;line-height:1.35;text-align:left;padding:6px 12px}
 .ux-stat{min-width:0;flex:1 1 calc(50% - 12px);max-width:none}
-.ux-stat b{font-size:1.3rem}
+.ux-stat b{font-size:1.28rem}
 .ux-brow{grid-template-columns:1fr}
 .watermark-kut img{width:420px !important}
 div[data-testid="stMetric"]{padding:12px 12px 10px 16px}
 div[data-testid="stMetricValue"]{font-size:1.1rem !important;font-size:clamp(.95rem,7.5cqw,1.25rem) !important}
+.ux-rcard{padding:14px}
 
 /* area sentuh >= 48px, input 16px agar iPhone tidak zoom sendiri */
-.stApp div.stButton > button,.stApp div[data-testid="stFormSubmitButton"] > button,.stApp div[data-testid="stDownloadButton"] > button{min-height:54px !important;padding:10px 12px !important;font-size:.9rem !important;line-height:1.25 !important}
+.stApp div.stButton > button,.stApp div[data-testid="stFormSubmitButton"] > button,.stApp div[data-testid="stDownloadButton"] > button,.stApp a[data-testid="stLinkButton"]{min-height:54px !important;padding:10px 12px !important;font-size:.92rem !important;line-height:1.25 !important}
 .stApp div.stButton > button *{white-space:normal !important}
 div[data-baseweb="input"] input,div[data-baseweb="base-input"] input,div[data-baseweb="textarea"] textarea,div[data-baseweb="select"] input,.stTextInput input,.stNumberInput input,.stDateInput input,.stTextArea textarea{font-size:16px !important}
 div[data-baseweb="input"] input,div[data-baseweb="base-input"] input{padding:12px 14px !important}
-div[data-baseweb="select"] > div{min-height:50px !important}
+div[data-baseweb="select"] > div,[data-testid="stSelectbox"] div:has(> input[role="combobox"]),[data-testid="stTextInputRootElement"],[data-testid="stNumberInputContainer"]{min-height:50px !important}
 li[role="option"]{min-height:46px !important}
-div[data-testid="stCheckbox"] label{min-height:44px;align-items:center}
+div[data-testid="stCheckbox"] label,div[data-testid="stToggle"] label{min-height:44px;align-items:center}
+div[data-testid="stRadio"] > div[role="radiogroup"]:not([aria-orientation="horizontal"]) label{min-height:44px;align-items:center}
+button[data-testid="stNumberInputStepUp"],button[data-testid="stNumberInputStepDown"]{min-width:44px !important;min-height:44px !important}
 
-/* tab bisa digeser, upload selebar layar */
-.stTabs [data-baseweb="tab-list"]{overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none}
-.stTabs [data-baseweb="tab"]{white-space:nowrap;flex:0 0 auto;padding:10px 14px}
+/* tab bisa digeser dengan jari, upload selebar layar */
+[data-testid="stTabs"] [role="tablist"],.stTabs [data-baseweb="tab-list"]{overflow-x:auto;flex-wrap:nowrap;scrollbar-width:none;scroll-snap-type:x proximity;-webkit-overflow-scrolling:touch}
+[data-testid="stTabs"] [role="tablist"]::-webkit-scrollbar,.stTabs [data-baseweb="tab-list"]::-webkit-scrollbar{display:none}
+[data-testid="stTabs"] [role="tab"],.stTabs [data-baseweb="tab"]{white-space:nowrap;flex:0 0 auto;padding:11px 15px;scroll-snap-align:start}
 div[data-testid="stExpander"] summary{min-height:48px}
 section[data-testid="stFileUploaderDropzone"]{flex-direction:column;align-items:stretch;gap:.6rem;padding:1rem}
 section[data-testid="stFileUploaderDropzone"] button{width:100%;min-height:48px}
+/* chip proses tidak menutupi tombol di HP */
+[data-testid="stAppViewContainer"]::after{right:50%;transform:translate(50%,8px);bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+.stApp[data-test-script-state="running"] [data-testid="stAppViewContainer"]::after{transform:translate(50%,0)}
+/* bilah atas menempel dibuat ramping agar tidak memakan layar HP */
+div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main) button{min-height:44px !important;padding:6px 8px !important;font-size:.8rem !important}
+div[data-testid="stHorizontalBlock"]:has(.st-key-btn_back_main){padding:6px 0 4px;gap:.4rem !important}
 </style>
 """
 
 # CSS layar login (pengganti blok lama: tombol besar merah/biru sesuai label 🔴 / 🔵)
 _UX_CSS_LOGIN = """
 <style>
-.stApp div.stButton > button{min-height:68px !important;font-size:1.02rem !important;font-weight:800 !important;text-transform:uppercase;letter-spacing:.06em;border-radius:14px !important}
-.stApp button[kind="primary"],.stApp button[data-testid="stBaseButton-primary"]{background:linear-gradient(135deg,#F43F5E,#BE123C) !important;color:#fff !important;border:1px solid rgba(255,255,255,.2) !important;box-shadow:0 10px 22px -8px rgba(225,29,72,.6) !important}
-.stApp button[kind="secondary"],.stApp button[data-testid="stBaseButton-secondary"]{background:linear-gradient(135deg,#3B82F6,#1D4ED8) !important;color:#fff !important;border:1px solid rgba(255,255,255,.2) !important;box-shadow:0 10px 22px -8px rgba(37,99,235,.6) !important}
+.stApp div.stButton > button{min-height:62px !important;font-size:1rem !important;font-weight:800 !important;text-transform:uppercase;letter-spacing:.06em;border-radius:14px !important}
+.stApp button[kind="primary"],.stApp button[data-testid="stBaseButton-primary"]{background:linear-gradient(135deg,#F43F5E,#BE123C) !important;color:#fff !important;border:1px solid rgba(255,255,255,.22) !important;box-shadow:0 8px 20px -8px rgba(225,29,72,.7),inset 0 1px 0 rgba(255,255,255,.25) !important}
+.stApp button[kind="secondary"],.stApp button[data-testid="stBaseButton-secondary"]{background:linear-gradient(135deg,#3B82F6,#4F46E5) !important;color:#fff !important;border:1px solid rgba(255,255,255,.22) !important;box-shadow:0 8px 20px -8px rgba(37,99,235,.7),inset 0 1px 0 rgba(255,255,255,.25) !important}
 </style>
 """
 
@@ -966,7 +1041,6 @@ if st.session_state['role'] is None and st.session_state.get('active_menu') not 
                 <div class='login-desc' style='font-size: 12.5px;'>Logistik, Tracking MBP (SiHD), SiSAVA, Executive Project, Program NOP &amp; SiDAVID.</div>
             </div>
         """, unsafe_allow_html=True)
-        st.write("")
         if st.button("🏢 PORTAL OFFICE", type="secondary", use_container_width=True, key="btn_login_office"):
             st.session_state['active_menu'] = "🏢 Portal Office"
             st.rerun()
@@ -1327,6 +1401,29 @@ CLOUDINARY_ACCOUNTS = [
     }
 ]
 
+def _ux_shrink_photo(raw, max_w=1600, quality=88, min_bytes=450_000):
+    """Foto HP berukuran 4-12 MB diperkecil dulu (lebar maks 1600px, JPEG q88) sebelum dikirim ke Cloudinary agar submit
+    jauh lebih cepat. Cloudinary tetap membatasi lebar 1200px & auto:eco seperti sebelumnya. Bila apa pun gagal atau file
+    sudah kecil/ber-transparansi, file ASLI dikirim apa adanya (perilaku lama)."""
+    try:
+        if not raw or len(raw) < min_bytes:
+            return raw
+        from PIL import Image as _PI, ImageOps as _PO
+        im = _PI.open(BytesIO(raw))
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            return raw
+        im = _PO.exif_transpose(im)
+        if im.mode != "RGB":
+            im = im.convert("RGB")
+        if im.width > max_w:
+            im = im.resize((max_w, max(1, round(im.height * max_w / im.width))), _PI.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=quality, optimize=True)
+        out = buf.getvalue()
+        return out if 0 < len(out) < len(raw) else raw
+    except Exception:
+        return raw
+
 def upload_image(file_obj, folder_name="solar_bts_healthcheck"):
     if file_obj is not None:
         try:
@@ -1345,7 +1442,7 @@ def upload_image(file_obj, folder_name="solar_bts_healthcheck"):
             # Tidak sampai buram, hanya membatasi lebar maksimal layar laptop (1200px)
             # dan kualitas diset ke auto-eco (Tetap tajam namun hemat MB)
             response = cloudinary.uploader.upload(
-                file_obj.getvalue(), 
+                _ux_shrink_photo(file_obj.getvalue()),
                 folder=folder_name,
                 transformation=[
                     {'width': 1200, 'crop': 'limit'}, 
@@ -10148,6 +10245,306 @@ def sisava_page():
     elif page == "🛠️ Kelola":
         sv_page_kelola(store, user)
 # =============================================================================
+@_ux_fragment
+def _ux_laporan_card(i):
+    """Satu kartu laporan pada menu Hasil Laporan. Dijalankan sebagai fragment: mencentang PDF, membuka detail atau
+    merevisi nama site hanya memuat ulang kartu ini, bukan 10-50 kartu sekaligus."""
+    db = get_laporan_db()
+    r = db[i]
+    site_id = r.get('site_name', 'Unknown')
+    kategori_site = r.get('kategori', 'SPS')
+    stat = r.get('status', '')
+
+    if stat == "Normal" or stat == "Done":
+        warna_status = "#00E676" 
+        icon = "🟢"
+    elif stat in ["Minor Issue", "Update Progress", "On Progress"]:
+        warna_status = "#FFC107" 
+        icon = "🟡"
+    else:
+        warna_status = "#FF5252" 
+        icon = "🔴"
+
+    is_new_reguler = kategori_site == "Site Reguler" and ("problem_alarm" in r or "cond_data" in r)
+    is_project = kategori_site == "Project"
+
+    if kategori_site == "Pangkalan Bun":
+        wa_text = generate_wa_pbu(r)
+    elif is_project:
+        pd_data = r.get('proj_data', {})
+        wa_text = f"*REPORT PROJECT ({pd_data.get('jenis_project', '')})* ⚡\n📍 *Project:* {site_id} ({r.get('nop', '-')})\n📅 *Tanggal:* {r.get('timestamp', '-')}\n👷 *Tim/FME:* {r.get('teknisi', '-')}\n📊 *Status Laporan:* {r.get('status', '-')}\n"
+        if pd_data.get('jenis_project') == "PO":
+            wa_text += f"\n*📋 DETAIL PO:*\n- No PO: {pd_data.get('no_po', '-')}\n- Mitra: {pd_data.get('mitra', '-')}\n- Pekerjaan Utama: {pd_data.get('tipe_pekerjaan', '-')}\n- Progress Keseluruhan: {pd_data.get('avg_progress', 0):.1f}%\n"
+            tabel_p = pd_data.get('tabel_pekerjaan', [])
+            if tabel_p:
+                wa_text += f"\n*🗺️ RINCIAN MULTI-SITE ({len(tabel_p)} Rute/Item):*\n"
+                for idx, tp in enumerate(tabel_p):
+                    asal = tp.get('Site Asal', '')
+                    tuj = tp.get('Site Tujuan', '')
+                    pek = tp.get('Pekerjaan Spesifik', '')
+                    prog = tp.get('Progress (%)', 0)
+                    stat_tp = tp.get('Status', '')
+                    rute = f"{asal} ➡️ {tuj}" if asal and tuj else (asal or tuj or "Site Project")
+                    wa_text += f"  {idx+1}. {rute} | {pek} ({prog}% - {stat_tp})\n"
+            if pd_data.get('tipe_pekerjaan') == "Instalasi Imacro":
+                wa_text += f"\n*🛠️ Progress Imacro:* {', '.join(pd_data.get('progress_imacro', []))}\n"
+        elif pd_data.get('jenis_project') == "SVA":
+            wa_text += f"\n*📋 DETAIL SVA:*\n- No Tiket: {pd_data.get('no_tiket', '-')}\n- Temuan: {pd_data.get('temuan_sva', '-')}\n"
+        if pd_data.get('note_akhir'):
+            wa_text += f"\n*📝 NOTE:* {pd_data.get('note_akhir')}\n"
+    elif is_new_reguler:
+        wa_text = f"*BERITA ACARA SITE REGULER* ⚡\n📍 *Site:* {site_id} ({r.get('nop', '-')})\n📅 *Tanggal:* {r.get('timestamp', '-')}\n👷 *FME:* {r.get('teknisi', '-')} ({r.get('role_fme', '-')})\n📊 *Status:* {r.get('status', '-')}\n\n*🚨 PROBLEM ALARM:*\n{r.get('problem_alarm', '-')}\n\n*🔧 ACTION / PERBAIKAN:*\n{', '.join(r.get('action_reguler', [])) if isinstance(r.get('action_reguler'), list) else r.get('action_reguler', '-')}\n"
+        cd = r.get('cond_data', {})
+        if cd:
+            if cd.get('v_rn'):
+                v_rst = cd.get('volt_ac_rst') or f"{cd.get('v_rn','-')}/{cd.get('v_sn','-')}/{cd.get('v_tn','-')}"
+                i_rst = cd.get('load_ac_rst') or f"{cd.get('i_r','-')}/{cd.get('i_s','-')}/{cd.get('i_t','-')}"
+                wa_text += f"\n*⚡ Power AC/DC:* Teg AC ({v_rst} V) | Arus AC ({i_rst} A) | Load DC ({cd.get('load_dc','-')} A)\n"
+            if cd.get('gen_v'):
+                wa_text += f"*⚙️ Genset/ATS:* Teg Out ({cd.get('gen_v','-')} V) | Arus ({cd.get('gen_i','-')} A) | HM ({cd.get('gen_hm','-')}) | BBM ({cd.get('gen_bbm','-')} L)\n"
+            if cd.get('note_action'):
+                wa_text += f"*📝 NOTE:* {cd.get('note_action')}\n"
+    else:
+        wa_text = f"*BERITA ACARA PREVENTIVE MAINTENANCE* ⚡\n📍 *Site:* {site_id} ({kategori_site} - {r.get('nop', '-')})\n📅 *Tanggal:* {r.get('timestamp', '-')}\n👷 *Pelaksana:* {r.get('teknisi', '-')}\n📊 *Status:* {r.get('status', '-')}\n\n*RINCIAN TINDAKAN:*\n{r.get('action', '-')}\n\n*POWER & LOAD:*\n- PLN: {r.get('pln_status', '-')}\n- Rectifier: {r.get('rect_brand', '-')} ({r.get('rect_out_v', '-')}V)\n- Load BTS: {r.get('total_load', '-')} A\n\n*SPAREPART:*\n{r.get('sparepart', '-')}"
+
+    wa_url = f"https://wa.me/?text={urllib.parse.quote(wa_text)}"
+
+    with st.container(border=False):
+        fme_tampil = r.get('teknisi', '-') if kategori_site != "Pangkalan Bun" else r.get('pb_te', '-')
+        st.markdown(
+            f'<div class="ux-rcard" style="border-left-color:{warna_status}">'
+            f'<div class="ux-rcard-top"><h3>{icon} {_esc(site_id)}</h3>'
+            f'<span class="ux-rcard-date" style="background:{warna_status}">📅 {_esc(r.get("timestamp", ""))}</span></div>'
+            f'<div class="ux-rcard-meta"><span><b>📝 Kategori:</b> {_esc(kategori_site)} ({_esc(r.get("nop", "-"))})</span>'
+            f'<span><b>👷 Tim:</b> {_esc(fme_tampil)}</span></div>'
+            f'<div class="ux-rcard-stat"><b>📊 Status Akhir:</b> <span style="color:{warna_status};font-weight:900">{_esc(stat)}</span></div>'
+            f'</div>', unsafe_allow_html=True)
+
+        c_btn1, c_btn2 = st.columns(2)
+        with c_btn1:
+            st.link_button("📱 Share Rangkuman Laporan (WA)", wa_url, use_container_width=True)
+        with c_btn2:
+            if kategori_site != "Pangkalan Bun" and not is_new_reguler and not is_project:
+                if st.checkbox("📄 Buat PDF Resmi", key=f"prep_pdf_{i}"):
+                    with st.spinner("⏳ Rendering Dokumen PDF Resolusi Tinggi..."):
+                        try:
+                            pdf_bytes = build_pdf(r)
+                            st.download_button(label="📥 Download PDF", data=pdf_bytes, file_name=f"Berita_Acara_{site_id}.pdf", mime="application/pdf", key=f"dl_pdf_{i}", type="primary", use_container_width=True)
+                        except Exception as e:
+                            st.error(f"Gagal memproses PDF: {e}")
+            else:
+                st.button("📄 Format Tanpa PDF", disabled=True, key=f"dl_pdf_dis_{i}", use_container_width=True)
+
+        if st.toggle("📂 Buka detail & dokumentasi laporan", key=f"dtl_open_{i}"):
+            if kategori_site == "Pangkalan Bun":
+                st.markdown("### 📋 SITE VISIT REPORT (Pangkalan Bun)")
+                st.write(f"**FME NAME:** {r.get('pb_te', '-')} | **Ticket:** {r.get('pb_ticket', '-')}")
+                st.write(f"**Catuan Power:** {r.get('pb_power', '-')} | **Status Akhir:** {stat}")
+
+                tpb1, tpb2, tpb3, tpb4 = st.tabs(["📌 Info & Recti", "⚡ Kelistrikan & ACPDB", "⛽ Genset & ENVA", "📝 Temuan & Activity"])
+                with tpb1:
+                    st.markdown("**Data Rectifier:**")
+                    for rect in r.get('pb_rectifiers', []): st.write(f"🔹 **{rect.get('tipe')}** | BCL: {rect.get('bcl')}% | Beban: {rect.get('load')}A | Voltase: {rect.get('dc_v')}V")
+                    st.markdown("<br>", unsafe_allow_html=True)
+                    tampilkan_grid_foto(r.get('pb_url_site', []), "📸 Foto Site / Kondisi Umum")
+                    tampilkan_grid_foto(r.get('pb_url_recti', []), "📸 Foto Rectifier & ENVA")
+                with tpb2:
+                    kel = r.get('pb_kelistrikan', {})
+                    acp = r.get('pb_acpdb', {})
+                    st.write(f"**Kelistrikan:** Daya KWH: {kel.get('daya', '-')} | Phasa: {kel.get('phasa', '-')} | Teg. G-N: {kel.get('v_gn', '-')}")
+                    st.write(f"**ACPDB:** Tersedia: {acp.get('ada', '-')} | Teg. RST thd N: {acp.get('v_rst_n', '-')}")
+                    st.markdown("<br>", unsafe_allow_html=True)
+                    tampilkan_grid_foto(r.get('pb_url_listrik', []), "📸 Foto Kelistrikan & ACPDB")
+                with tpb3:
+                    gen = r.get('pb_genset', {})
+                    en = r.get('pb_enva', {})
+                    st.write(f"**Genset:** Ada: {gen.get('ada', '-')} | Kapasitas: {gen.get('cap', '-')} | Tangki: {gen.get('tangki', '-')} | Sisa: {gen.get('bbm', '-')}")
+                    st.write(f"**ENVA:** Main Fail: {en.get('main_fail', '-')} | Rectifier Fail: {en.get('rect_fail', '-')} | High Temp: {en.get('high_temp', '-')}")
+                    st.markdown("<br>", unsafe_allow_html=True)
+                    tampilkan_grid_foto(r.get('pb_url_genset', []), "📸 Foto Genset / Tangki")
+                with tpb4:
+                    st.markdown("**Catatan/Temuan Tim:**")
+                    st.info(r.get('action', '-'))
+                    st.markdown("**Activity Report:**")
+                    if r.get('pb_act_power'): st.write(f"- Power & CME: {', '.join(r.get('pb_act_power'))}")
+                    if r.get('pb_act_trans'): st.write(f"- Transport: {', '.join(r.get('pb_act_trans'))}")
+                    if r.get('pb_act_osa'): st.write(f"- OSA Impact: {', '.join(r.get('pb_act_osa'))}")
+                    st.markdown("<br>", unsafe_allow_html=True)
+                    tampilkan_grid_foto(r.get('pb_url_act', []), "📸 Foto Temuan / Action Lapangan")
+
+            elif is_project:
+                st.markdown("### 📋 REPORT PROJECT")
+                pd_data = r.get('proj_data', {})
+                st.markdown(f"**👨‍🔧 Tim:** {r.get('teknisi', '-')} &nbsp;&nbsp;|&nbsp;&nbsp; **🏷️ Kategori:** Project {pd_data.get('jenis_project', '-')}")
+
+                if pd_data.get('jenis_project') == 'PO':
+                    st.info(f"**📋 Detail PO:** No PO: {pd_data.get('no_po','-')} | Mitra: {pd_data.get('mitra','-')} | Pekerjaan Utama: {pd_data.get('tipe_pekerjaan','-')}")
+                    val_po = float(str(pd_data.get('nilai_po', '0')).replace('.', '').replace(',', '')) if pd_data.get('nilai_po') else 0.0
+                    t_cost = pd_data.get('total_cost', 0.0)
+                    t_margin = pd_data.get('margin', 0.0)
+                    avg_prog = pd_data.get('avg_progress', 0.0)
+                    c_mar1, c_mar2, c_mar3, c_mar4 = st.columns(4)
+                    c_mar1.metric("💰 Nilai PO Total", f"Rp {val_po:,.0f}")
+                    c_mar2.metric("💸 Total Cost Pelaksanaan", f"Rp {t_cost:,.0f}")
+                    c_mar3.metric("📈 Profit Margin", f"Rp {t_margin:,.0f}")
+                    c_mar4.metric("📊 Rata-Rata Progress", f"{avg_prog:.1f}%")
+                    tabel_p = pd_data.get('tabel_pekerjaan', [])
+                    if tabel_p:
+                        st.markdown("#### 🗺️ Rincian Timeline, Progress & Cost Per-Site")
+                        st.dataframe(pd.DataFrame(tabel_p), use_container_width=True, hide_index=True)
+                    if pd_data.get('tipe_pekerjaan') == 'Instalasi Imacro':
+                        st.warning(f"**🛠️ Progress Checklists:** {', '.join(pd_data.get('progress_imacro', []))}")
+                elif pd_data.get('jenis_project') == 'SVA':
+                    st.info(f"**📋 Detail SVA:** No Tiket: {pd_data.get('no_tiket','-')} | Tanggal: {pd_data.get('tgl_sva','-')} | Temuan: {pd_data.get('temuan_sva','-')}")
+
+                st.markdown("<br>", unsafe_allow_html=True)
+                if pd_data.get('jenis_project') == 'PO':
+                    t1, t2, t3 = st.tabs(["📸 Foto Before", "📸 Foto On Progress", "📸 Foto After / BAST"])
+                    with t1: tampilkan_grid_foto(pd_data.get('url_awal', []), "Kondisi Awal")
+                    with t2: tampilkan_grid_foto(pd_data.get('url_proses', []), "Proses Pengerjaan")
+                    with t3: tampilkan_grid_foto(pd_data.get('url_akhir', []), "Hasil Akhir (BAST)")
+                else:
+                    t1, t2 = st.tabs(["📸 View Site & Perangkat", "📸 Temuan / Defect"])
+                    with t1: tampilkan_grid_foto(pd_data.get('url_sva1', []), "Foto View Site & Perangkat")
+                    with t2: tampilkan_grid_foto(pd_data.get('url_sva2', []), "Foto Temuan Defect")
+
+            elif is_new_reguler:
+                st.markdown("### 📋 SITE REGULER REPORT")
+                st.markdown(f"**👨‍🔧 FME:** {r.get('teknisi', '-')} ({r.get('role_fme', '-')}) &nbsp;&nbsp;|&nbsp;&nbsp; **🚨 Problem:** {r.get('problem_alarm', '-')}")
+                st.markdown(f"**🔧 Action Dikerjakan:** {', '.join(r.get('action_reguler', [])) if isinstance(r.get('action_reguler'), list) else r.get('action_reguler', '-')}")
+
+                cd = r.get('cond_data', {})
+                if cd:
+                    teks_info = ""
+                    if cd.get('v_rn'):
+                        v_rst = cd.get('volt_ac_rst') or f"{cd.get('v_rn','-')}/{cd.get('v_sn','-')}/{cd.get('v_tn','-')}"
+                        i_rst = cd.get('load_ac_rst') or f"{cd.get('i_r','-')}/{cd.get('i_s','-')}/{cd.get('i_t','-')}"
+                        teks_info += f"**⚡ Power AC/DC:** Teg AC ({v_rst} V) | Arus AC ({i_rst} A) | Load DC ({cd.get('load_dc','-')} A) | BCL ({cd.get('set_bcl','-')}) | Cap ({cd.get('set_cap','-')})\n\n"
+                    if cd.get('gen_v'):
+                        teks_info += f"**⚙️ Genset/ATS:** Teg Out ({cd.get('gen_v','-')} V) | Arus ({cd.get('gen_i','-')} A) | ATS ({cd.get('gen_ats','-')}) | Issue ({cd.get('gen_issue','-')}) | HM ({cd.get('gen_hm','-')}) | BBM ({cd.get('gen_bbm','-')} L)\n\n"
+                    if teks_info: st.info(teks_info)
+                    if cd.get('note_action'):
+                        st.warning(f"**📝 NOTE/REMARK Lapangan:** {cd.get('note_action')}")
+
+                st.markdown("<br>", unsafe_allow_html=True)
+                t1, t2, t3 = st.tabs(["📸 Problem Alarm", "📸 Action Perbaikan", "📸 Eviden Parameter"])
+                with t1: tampilkan_grid_foto(r.get('url_problem', []), "Dokumentasi Problem Alarm")
+                with t2: tampilkan_grid_foto(r.get('url_action', []), "Dokumentasi Perbaikan / Action")
+                with t3: 
+                    if cd:
+                        eviden_list = [
+                            (cd.get('url_v_rn'), f"Teg AC R-N: {cd.get('v_rn', '-')} V"),
+                            (cd.get('url_v_sn'), f"Teg AC S-N: {cd.get('v_sn', '-')} V"),
+                            (cd.get('url_v_tn'), f"Teg AC T-N: {cd.get('v_tn', '-')} V"),
+                            (cd.get('url_i_r'), f"Load AC R: {cd.get('i_r', '-')} A"),
+                            (cd.get('url_i_s'), f"Load AC S: {cd.get('i_s', '-')} A"),
+                            (cd.get('url_i_t'), f"Load AC T: {cd.get('i_t', '-')} A"),
+                            (cd.get('url_ldc'), f"Load DC Total: {cd.get('load_dc', '-')} A"),
+                            (cd.get('url_bcl'), f"Set BCL: {cd.get('set_bcl', '-')}"),
+                            (cd.get('url_cap'), f"Set Capacity: {cd.get('set_cap', '-')}"),
+                            (cd.get('url_mod'), f"Module Kontroler: {cd.get('mod_rusak', '-')}"),
+                            (cd.get('url_gen_v'), f"Tegangan Out Genset: {cd.get('gen_v', '-')} V"),
+                            (cd.get('url_gen_i'), f"Load Arus Genset: {cd.get('gen_i', '-')} A"),
+                            (cd.get('url_gen_ats'), f"Panel ATS: {cd.get('gen_ats', '-')}"),
+                            (cd.get('url_gen_issue'), f"Kondisi Mesin: {cd.get('gen_issue', '-')}"),
+                            (cd.get('url_gen_hm'), f"Hour Meter: {cd.get('gen_hm', '-')} HM"),
+                            (cd.get('url_gen_bbm'), f"Sisa BBM: {cd.get('gen_bbm', '-')} Liter")
+                        ]
+                        ada_foto = False
+                        for u_ev, cap_ev in eviden_list:
+                            if u_ev:
+                                ada_foto = True
+                                tampilkan_grid_foto([u_ev], f"📌 {cap_ev}")
+                        if not ada_foto: st.write("Belum ada foto parameter pengukuran pada laporan ini.")
+                    else:
+                        st.write("Tidak ada parameter pengukuran yang dilaporkan.")
+            else:
+                st.warning("⏱️ Data di bawah ini direkam menggunakan Form Versi Lama (sebelum ada pemisahan layout).")
+                st.markdown(f"**👨‍🔧 Pelaksana (Teknisi):** {r.get('teknisi', '-')} &nbsp;&nbsp;|&nbsp;&nbsp; **⚡ Beban Load:** {r.get('total_load', '-')} A")
+                st.markdown(f"**🔧 Action Dikerjakan:** {r.get('action', '-')}")
+                if r.get('sparepart'): st.warning(f"**📦 Sparepart Diganti:** {r['sparepart']}")
+                if r.get('remark'): st.info(f"**📝 Remark:** {r['remark']}")
+                st.markdown("<br>", unsafe_allow_html=True)
+
+                ltab1, ltab2, ltab3, ltab4, ltab5 = st.tabs(["🏗️ 1. Fisik", "☀️ 2. Panel SPS", "🔌 3. Recti & Genset", "🔋 4. Baterai & Gnd", "📂 5. Datalog"])
+                with ltab1:
+                    st.write(f"- Kondisi Site: {r.get('site_cond', '-')} | Tower: {r.get('tower_cond', '-')} | Shading: {r.get('shading_status', '-')}")
+                    tampilkan_grid_foto(r.get('url_sites'), "📸 View Site")
+                    tampilkan_grid_foto(r.get('url_shadings'), "📸 Shading")
+                    tampilkan_grid_foto(r.get('extras_fisik'), "📸 Tambahan")
+                with ltab2:
+                    st.write(f"**Status Panel:** {r.get('status_panel', '-')} ({r.get('jml_panel_rusak', 0)} Rusak) | **Merk Panel:** {r.get('merk_panel', '-')}")
+                    st.write(f"**Status SCC:** {r.get('status_scc', '-')} ({r.get('jml_scc_nok', 0)} Rusak) | **Merk SCC:** {r.get('merk_scc', '-')}")
+                    for p in r.get('panel_data', []):
+                        st.markdown(f"**{p.get('Panel', '-')}** | Voc: {p.get('Voc','-')}V | Isc: {p.get('Isc','-')}A")
+                        cb, ca = st.columns(2)
+                        with cb: tampilkan_grid_foto(p.get('URL_Before') or p.get('URLs_Before'), "📸 KONDISI PANEL")
+                        with ca: tampilkan_grid_foto(p.get('URL_After') or p.get('URLs_After'), "✨ PENGUKURAN")
+                        st.divider()
+                    tampilkan_grid_foto(r.get('extras_panel'), "📸 Tambahan Panel")
+                with ltab3:
+                    c_p1, c_p2 = st.columns(2)
+                    with c_p1:
+                        st.write(f"**PLN:** {r.get('pln_status', '-')} | **Rectifier:** {r.get('rect_brand', '-')} ({r.get('rect_out_v', '-')}V)")
+                        st.write(f"**Possibility PSB:** {r.get('possibility_psb', '-')} | **Jarak PLN:** {r.get('jarak_pln', '-')}")
+                        tampilkan_grid_foto(r.get('url_rects'), "📸 Rectifier")
+                    with c_p2:
+                        st.write(f"**Genset:** {r.get('genset_status', '-')} | **BBM:** {r.get('fuel_pct', '-')}%")
+                        tampilkan_grid_foto(r.get('url_gensets'), "📸 Genset")
+                    st.divider()
+                    tampilkan_grid_foto(r.get('extras_elektrikal'), "📸 Tambahan Mesin/Elektrikal")
+                with ltab4:
+                    st.markdown("### 🔋 Bank Baterai")
+                    st.write(f"**Status Baterai Keseluruhan:** {r.get('status_battery', '-')} ({r.get('jml_bat_rusak', 0)} Rusak) | **Merk Baterai:** {r.get('tipe_battery', '-')}")
+                    for b in r.get('battery_data', []):
+                        with st.container(border=True):
+                            bc1, bc2 = st.columns([2, 1])
+                            with bc1:
+                                st.markdown(f"**{b.get('Baterai', 'Baterai')}**")
+                                st.write(f"🔹 **Voltase:** {b.get('Voltase', '-') } V  |  🌡 **Load Charging:** {b.get('Suhu', '-') } A")
+                                st.write(f"🔍 **Kondisi Fisik:** {b.get('Kondisi', '-')}")
+                            bat_urls = b.get('URL_Fotos') or b.get('URL_Foto')
+                            if bat_urls:
+                                st.markdown("")
+                                tampilkan_grid_foto(bat_urls, "📸 Dokumentasi Baterai")
+                        st.markdown("")
+                    st.markdown("---")
+                    st.markdown("### 🌍 Sistem Grounding")
+                    st.write(f"⚡ **Tahanan Grounding:** {r.get('earth_ohm', '-')} Ohm")
+                    tampilkan_grid_foto(r.get('url_grds'), "📸 Foto Grounding")
+                    tampilkan_grid_foto(r.get('extras_baterai'), "📸 Tambahan Baterai & Grounding")
+                with ltab5:
+                    st.markdown("📂 **Datalog Universal yang Tersimpan:**")
+                    dls = r.get('datalog_files', [])
+                    if dls:
+                        for dl in dls: st.markdown(f"- 🔗 [{dl['name']}]({dl['url']})")
+                    else: st.info("Tidak ada file datalog diunggah pada site ini.")
+
+            if st.session_state['role'] == 'Admin':
+                st.markdown("<br>", unsafe_allow_html=True)
+                with st.container(border=True):
+                    if is_project and r.get('proj_data', {}).get('jenis_project') == 'PO':
+                        st.markdown("<h4 style='color: var(--primary-color);'>🛠 UPDATE PROGRESS PROJECT & FOTO SUSULAN</h4>", unsafe_allow_html=True)
+                        st.info("💡 Update progress tabel bisa dilakukan di menu Executive Project Dashboard.")
+                    else:
+                        st.markdown("<h4 style='color: var(--primary-color);'>🛠 REVISI NAMA SITE / FME</h4>", unsafe_allow_html=True)
+                        ce1, ce2 = st.columns(2)
+                        with ce1: new_sreg = st.text_input("Edit Nama Site", r.get('site_name',''), key=f"esreg_{i}")
+                        with ce2: new_freg = st.text_input("Edit Nama FME / Tim", r.get('teknisi',''), key=f"efreg_{i}")
+
+                        if st.button("💾 Simpan Perubahan", key=f"breg_{i}"):
+                            with st.spinner("Menyimpan..."):
+                                r['site_name'], r['teknisi'] = new_sreg, new_freg
+                                sheet = connect_gsheets(r.get('_sheet', 'Report Preventive'))
+                                if sheet:
+                                    sheet.update_cell(r.get('_row', i + 2), 2, new_sreg)
+                                    sheet.update_cell(r.get('_row', i + 2), 4, new_freg)
+                                    sheet.update_cell(r.get('_row', i + 2), 6, json.dumps(r))
+                                    fetch_data_from_gsheets.clear() 
+                            st.success("✅ REVISI BERHASIL!")
+                            st.rerun()
+
+
 if 'active_menu' not in st.session_state:
     st.session_state['active_menu'] = None
 
@@ -11672,306 +12069,7 @@ elif menu == "📊 Hasil Laporan & Dashboard":
             # TAMPILAN KARTU UI MODERN & URUTAN TERBARU DI ATAS (TERPAGINASI)
             # ---------------------------------------------------------------------
             for i in filtered_indices[p_start:p_end]:
-                r = db[i]
-                site_id = r.get('site_name', 'Unknown')
-                kategori_site = r.get('kategori', 'SPS')
-                stat = r.get('status', '')
-                
-                if stat == "Normal" or stat == "Done":
-                    warna_status = "#00E676" 
-                    icon = "🟢"
-                elif stat in ["Minor Issue", "Update Progress", "On Progress"]:
-                    warna_status = "#FFC107" 
-                    icon = "🟡"
-                else:
-                    warna_status = "#FF5252" 
-                    icon = "🔴"
-                
-                is_new_reguler = kategori_site == "Site Reguler" and ("problem_alarm" in r or "cond_data" in r)
-                is_project = kategori_site == "Project"
-                
-                if kategori_site == "Pangkalan Bun":
-                    wa_text = generate_wa_pbu(r)
-                elif is_project:
-                    pd_data = r.get('proj_data', {})
-                    wa_text = f"*REPORT PROJECT ({pd_data.get('jenis_project', '')})* ⚡\n📍 *Project:* {site_id} ({r.get('nop', '-')})\n📅 *Tanggal:* {r.get('timestamp', '-')}\n👷 *Tim/FME:* {r.get('teknisi', '-')}\n📊 *Status Laporan:* {r.get('status', '-')}\n"
-                    if pd_data.get('jenis_project') == "PO":
-                        wa_text += f"\n*📋 DETAIL PO:*\n- No PO: {pd_data.get('no_po', '-')}\n- Mitra: {pd_data.get('mitra', '-')}\n- Pekerjaan Utama: {pd_data.get('tipe_pekerjaan', '-')}\n- Progress Keseluruhan: {pd_data.get('avg_progress', 0):.1f}%\n"
-                        tabel_p = pd_data.get('tabel_pekerjaan', [])
-                        if tabel_p:
-                            wa_text += f"\n*🗺️ RINCIAN MULTI-SITE ({len(tabel_p)} Rute/Item):*\n"
-                            for idx, tp in enumerate(tabel_p):
-                                asal = tp.get('Site Asal', '')
-                                tuj = tp.get('Site Tujuan', '')
-                                pek = tp.get('Pekerjaan Spesifik', '')
-                                prog = tp.get('Progress (%)', 0)
-                                stat_tp = tp.get('Status', '')
-                                rute = f"{asal} ➡️ {tuj}" if asal and tuj else (asal or tuj or "Site Project")
-                                wa_text += f"  {idx+1}. {rute} | {pek} ({prog}% - {stat_tp})\n"
-                        if pd_data.get('tipe_pekerjaan') == "Instalasi Imacro":
-                            wa_text += f"\n*🛠️ Progress Imacro:* {', '.join(pd_data.get('progress_imacro', []))}\n"
-                    elif pd_data.get('jenis_project') == "SVA":
-                        wa_text += f"\n*📋 DETAIL SVA:*\n- No Tiket: {pd_data.get('no_tiket', '-')}\n- Temuan: {pd_data.get('temuan_sva', '-')}\n"
-                    if pd_data.get('note_akhir'):
-                        wa_text += f"\n*📝 NOTE:* {pd_data.get('note_akhir')}\n"
-                elif is_new_reguler:
-                    wa_text = f"*BERITA ACARA SITE REGULER* ⚡\n📍 *Site:* {site_id} ({r.get('nop', '-')})\n📅 *Tanggal:* {r.get('timestamp', '-')}\n👷 *FME:* {r.get('teknisi', '-')} ({r.get('role_fme', '-')})\n📊 *Status:* {r.get('status', '-')}\n\n*🚨 PROBLEM ALARM:*\n{r.get('problem_alarm', '-')}\n\n*🔧 ACTION / PERBAIKAN:*\n{', '.join(r.get('action_reguler', [])) if isinstance(r.get('action_reguler'), list) else r.get('action_reguler', '-')}\n"
-                    cd = r.get('cond_data', {})
-                    if cd:
-                        if cd.get('v_rn'):
-                            v_rst = cd.get('volt_ac_rst') or f"{cd.get('v_rn','-')}/{cd.get('v_sn','-')}/{cd.get('v_tn','-')}"
-                            i_rst = cd.get('load_ac_rst') or f"{cd.get('i_r','-')}/{cd.get('i_s','-')}/{cd.get('i_t','-')}"
-                            wa_text += f"\n*⚡ Power AC/DC:* Teg AC ({v_rst} V) | Arus AC ({i_rst} A) | Load DC ({cd.get('load_dc','-')} A)\n"
-                        if cd.get('gen_v'):
-                            wa_text += f"*⚙️ Genset/ATS:* Teg Out ({cd.get('gen_v','-')} V) | Arus ({cd.get('gen_i','-')} A) | HM ({cd.get('gen_hm','-')}) | BBM ({cd.get('gen_bbm','-')} L)\n"
-                        if cd.get('note_action'):
-                            wa_text += f"*📝 NOTE:* {cd.get('note_action')}\n"
-                else:
-                    wa_text = f"*BERITA ACARA PREVENTIVE MAINTENANCE* ⚡\n📍 *Site:* {site_id} ({kategori_site} - {r.get('nop', '-')})\n📅 *Tanggal:* {r.get('timestamp', '-')}\n👷 *Pelaksana:* {r.get('teknisi', '-')}\n📊 *Status:* {r.get('status', '-')}\n\n*RINCIAN TINDAKAN:*\n{r.get('action', '-')}\n\n*POWER & LOAD:*\n- PLN: {r.get('pln_status', '-')}\n- Rectifier: {r.get('rect_brand', '-')} ({r.get('rect_out_v', '-')}V)\n- Load BTS: {r.get('total_load', '-')} A\n\n*SPAREPART:*\n{r.get('sparepart', '-')}"
-                
-                wa_url = f"https://wa.me/?text={urllib.parse.quote(wa_text)}"
-    
-                with st.container(border=False):
-                    fme_tampil = r.get('teknisi', '-') if kategori_site != "Pangkalan Bun" else r.get('pb_te', '-')
-                    st.markdown(f"""
-                        <div style="padding: 18px 20px; border-radius: 12px; border-left: 8px solid {warna_status}; background-color: var(--secondary-background-color); margin-bottom: 12px; box-shadow: 0 6px 16px rgba(0,0,0,0.08); border-top: 1px solid rgba(128,128,128,0.1); border-right: 1px solid rgba(128,128,128,0.1); border-bottom: 1px solid rgba(128,128,128,0.1);">
-                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                                <h3 style="margin: 0; padding: 0; font-size: 22px; font-weight: 800;">{icon} {site_id}</h3>
-                                <span style="font-size: 13px; font-weight: 700; color: #ffffff; background-color: {warna_status}; padding: 4px 12px; border-radius: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.2);">📅 {r.get('timestamp', '')}</span>
-                            </div>
-                            <div style="font-size: 15px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-                                <span style="background-color: rgba(128,128,128,0.1); padding: 4px 10px; border-radius: 6px;"><b>📝 Kategori:</b> {kategori_site} ({r.get('nop', '-')})</span>
-                                <span style="background-color: rgba(128,128,128,0.1); padding: 4px 10px; border-radius: 6px;"><b>👷 Tim:</b> {fme_tampil}</span>
-                            </div>
-                            <div style="font-size: 15px; border-top: 1px dashed rgba(128,128,128,0.3); padding-top: 8px; margin-top: 8px;">
-                                <b>📊 Status Akhir:</b> <span style="color: {warna_status}; font-weight: 900; font-size: 16px;">{stat}</span>
-                            </div>
-                        </div>
-                    """, unsafe_allow_html=True)
-                    
-                    c_btn1, c_btn2 = st.columns(2)
-                    with c_btn1:
-                        st.link_button("📱 Share Rangkuman Laporan (WA)", wa_url, use_container_width=True)
-                    with c_btn2:
-                        if kategori_site != "Pangkalan Bun" and not is_new_reguler and not is_project:
-                            if st.checkbox("📄 Buat PDF Resmi", key=f"prep_pdf_{i}"):
-                                with st.spinner("⏳ Rendering Dokumen PDF Resolusi Tinggi..."):
-                                    try:
-                                        pdf_bytes = build_pdf(r)
-                                        st.download_button(label="📥 Download PDF", data=pdf_bytes, file_name=f"Berita_Acara_{site_id}.pdf", mime="application/pdf", key=f"dl_pdf_{i}", type="primary", use_container_width=True)
-                                    except Exception as e:
-                                        st.error(f"Gagal memproses PDF: {e}")
-                        else:
-                            st.button("📄 Format Tanpa PDF", disabled=True, key=f"dl_pdf_dis_{i}", use_container_width=True)
-    
-                    with st.expander("📂 BUKA DETAIL & DOKUMENTASI LAPORAN"):
-                        if kategori_site == "Pangkalan Bun":
-                            st.markdown("### 📋 SITE VISIT REPORT (Pangkalan Bun)")
-                            st.write(f"**FME NAME:** {r.get('pb_te', '-')} | **Ticket:** {r.get('pb_ticket', '-')}")
-                            st.write(f"**Catuan Power:** {r.get('pb_power', '-')} | **Status Akhir:** {stat}")
-                            
-                            tpb1, tpb2, tpb3, tpb4 = st.tabs(["📌 Info & Recti", "⚡ Kelistrikan & ACPDB", "⛽ Genset & ENVA", "📝 Temuan & Activity"])
-                            with tpb1:
-                                st.markdown("**Data Rectifier:**")
-                                for rect in r.get('pb_rectifiers', []): st.write(f"🔹 **{rect.get('tipe')}** | BCL: {rect.get('bcl')}% | Beban: {rect.get('load')}A | Voltase: {rect.get('dc_v')}V")
-                                st.markdown("<br>", unsafe_allow_html=True)
-                                tampilkan_grid_foto(r.get('pb_url_site', []), "📸 Foto Site / Kondisi Umum")
-                                tampilkan_grid_foto(r.get('pb_url_recti', []), "📸 Foto Rectifier & ENVA")
-                            with tpb2:
-                                kel = r.get('pb_kelistrikan', {})
-                                acp = r.get('pb_acpdb', {})
-                                st.write(f"**Kelistrikan:** Daya KWH: {kel.get('daya', '-')} | Phasa: {kel.get('phasa', '-')} | Teg. G-N: {kel.get('v_gn', '-')}")
-                                st.write(f"**ACPDB:** Tersedia: {acp.get('ada', '-')} | Teg. RST thd N: {acp.get('v_rst_n', '-')}")
-                                st.markdown("<br>", unsafe_allow_html=True)
-                                tampilkan_grid_foto(r.get('pb_url_listrik', []), "📸 Foto Kelistrikan & ACPDB")
-                            with tpb3:
-                                gen = r.get('pb_genset', {})
-                                en = r.get('pb_enva', {})
-                                st.write(f"**Genset:** Ada: {gen.get('ada', '-')} | Kapasitas: {gen.get('cap', '-')} | Tangki: {gen.get('tangki', '-')} | Sisa: {gen.get('bbm', '-')}")
-                                st.write(f"**ENVA:** Main Fail: {en.get('main_fail', '-')} | Rectifier Fail: {en.get('rect_fail', '-')} | High Temp: {en.get('high_temp', '-')}")
-                                st.markdown("<br>", unsafe_allow_html=True)
-                                tampilkan_grid_foto(r.get('pb_url_genset', []), "📸 Foto Genset / Tangki")
-                            with tpb4:
-                                st.markdown("**Catatan/Temuan Tim:**")
-                                st.info(r.get('action', '-'))
-                                st.markdown("**Activity Report:**")
-                                if r.get('pb_act_power'): st.write(f"- Power & CME: {', '.join(r.get('pb_act_power'))}")
-                                if r.get('pb_act_trans'): st.write(f"- Transport: {', '.join(r.get('pb_act_trans'))}")
-                                if r.get('pb_act_osa'): st.write(f"- OSA Impact: {', '.join(r.get('pb_act_osa'))}")
-                                st.markdown("<br>", unsafe_allow_html=True)
-                                tampilkan_grid_foto(r.get('pb_url_act', []), "📸 Foto Temuan / Action Lapangan")
-    
-                        elif is_project:
-                            st.markdown("### 📋 REPORT PROJECT")
-                            pd_data = r.get('proj_data', {})
-                            st.markdown(f"**👨‍🔧 Tim:** {r.get('teknisi', '-')} &nbsp;&nbsp;|&nbsp;&nbsp; **🏷️ Kategori:** Project {pd_data.get('jenis_project', '-')}")
-                            
-                            if pd_data.get('jenis_project') == 'PO':
-                                st.info(f"**📋 Detail PO:** No PO: {pd_data.get('no_po','-')} | Mitra: {pd_data.get('mitra','-')} | Pekerjaan Utama: {pd_data.get('tipe_pekerjaan','-')}")
-                                val_po = float(str(pd_data.get('nilai_po', '0')).replace('.', '').replace(',', '')) if pd_data.get('nilai_po') else 0.0
-                                t_cost = pd_data.get('total_cost', 0.0)
-                                t_margin = pd_data.get('margin', 0.0)
-                                avg_prog = pd_data.get('avg_progress', 0.0)
-                                c_mar1, c_mar2, c_mar3, c_mar4 = st.columns(4)
-                                c_mar1.metric("💰 Nilai PO Total", f"Rp {val_po:,.0f}")
-                                c_mar2.metric("💸 Total Cost Pelaksanaan", f"Rp {t_cost:,.0f}")
-                                c_mar3.metric("📈 Profit Margin", f"Rp {t_margin:,.0f}")
-                                c_mar4.metric("📊 Rata-Rata Progress", f"{avg_prog:.1f}%")
-                                tabel_p = pd_data.get('tabel_pekerjaan', [])
-                                if tabel_p:
-                                    st.markdown("#### 🗺️ Rincian Timeline, Progress & Cost Per-Site")
-                                    st.dataframe(pd.DataFrame(tabel_p), use_container_width=True, hide_index=True)
-                                if pd_data.get('tipe_pekerjaan') == 'Instalasi Imacro':
-                                    st.warning(f"**🛠️ Progress Checklists:** {', '.join(pd_data.get('progress_imacro', []))}")
-                            elif pd_data.get('jenis_project') == 'SVA':
-                                st.info(f"**📋 Detail SVA:** No Tiket: {pd_data.get('no_tiket','-')} | Tanggal: {pd_data.get('tgl_sva','-')} | Temuan: {pd_data.get('temuan_sva','-')}")
-                                
-                            st.markdown("<br>", unsafe_allow_html=True)
-                            if pd_data.get('jenis_project') == 'PO':
-                                t1, t2, t3 = st.tabs(["📸 Foto Before", "📸 Foto On Progress", "📸 Foto After / BAST"])
-                                with t1: tampilkan_grid_foto(pd_data.get('url_awal', []), "Kondisi Awal")
-                                with t2: tampilkan_grid_foto(pd_data.get('url_proses', []), "Proses Pengerjaan")
-                                with t3: tampilkan_grid_foto(pd_data.get('url_akhir', []), "Hasil Akhir (BAST)")
-                            else:
-                                t1, t2 = st.tabs(["📸 View Site & Perangkat", "📸 Temuan / Defect"])
-                                with t1: tampilkan_grid_foto(pd_data.get('url_sva1', []), "Foto View Site & Perangkat")
-                                with t2: tampilkan_grid_foto(pd_data.get('url_sva2', []), "Foto Temuan Defect")
-                                
-                        elif is_new_reguler:
-                            st.markdown("### 📋 SITE REGULER REPORT")
-                            st.markdown(f"**👨‍🔧 FME:** {r.get('teknisi', '-')} ({r.get('role_fme', '-')}) &nbsp;&nbsp;|&nbsp;&nbsp; **🚨 Problem:** {r.get('problem_alarm', '-')}")
-                            st.markdown(f"**🔧 Action Dikerjakan:** {', '.join(r.get('action_reguler', [])) if isinstance(r.get('action_reguler'), list) else r.get('action_reguler', '-')}")
-                            
-                            cd = r.get('cond_data', {})
-                            if cd:
-                                teks_info = ""
-                                if cd.get('v_rn'):
-                                    v_rst = cd.get('volt_ac_rst') or f"{cd.get('v_rn','-')}/{cd.get('v_sn','-')}/{cd.get('v_tn','-')}"
-                                    i_rst = cd.get('load_ac_rst') or f"{cd.get('i_r','-')}/{cd.get('i_s','-')}/{cd.get('i_t','-')}"
-                                    teks_info += f"**⚡ Power AC/DC:** Teg AC ({v_rst} V) | Arus AC ({i_rst} A) | Load DC ({cd.get('load_dc','-')} A) | BCL ({cd.get('set_bcl','-')}) | Cap ({cd.get('set_cap','-')})\n\n"
-                                if cd.get('gen_v'):
-                                    teks_info += f"**⚙️ Genset/ATS:** Teg Out ({cd.get('gen_v','-')} V) | Arus ({cd.get('gen_i','-')} A) | ATS ({cd.get('gen_ats','-')}) | Issue ({cd.get('gen_issue','-')}) | HM ({cd.get('gen_hm','-')}) | BBM ({cd.get('gen_bbm','-')} L)\n\n"
-                                if teks_info: st.info(teks_info)
-                                if cd.get('note_action'):
-                                    st.warning(f"**📝 NOTE/REMARK Lapangan:** {cd.get('note_action')}")
-                                
-                            st.markdown("<br>", unsafe_allow_html=True)
-                            t1, t2, t3 = st.tabs(["📸 Problem Alarm", "📸 Action Perbaikan", "📸 Eviden Parameter"])
-                            with t1: tampilkan_grid_foto(r.get('url_problem', []), "Dokumentasi Problem Alarm")
-                            with t2: tampilkan_grid_foto(r.get('url_action', []), "Dokumentasi Perbaikan / Action")
-                            with t3: 
-                                if cd:
-                                    eviden_list = [
-                                        (cd.get('url_v_rn'), f"Teg AC R-N: {cd.get('v_rn', '-')} V"),
-                                        (cd.get('url_v_sn'), f"Teg AC S-N: {cd.get('v_sn', '-')} V"),
-                                        (cd.get('url_v_tn'), f"Teg AC T-N: {cd.get('v_tn', '-')} V"),
-                                        (cd.get('url_i_r'), f"Load AC R: {cd.get('i_r', '-')} A"),
-                                        (cd.get('url_i_s'), f"Load AC S: {cd.get('i_s', '-')} A"),
-                                        (cd.get('url_i_t'), f"Load AC T: {cd.get('i_t', '-')} A"),
-                                        (cd.get('url_ldc'), f"Load DC Total: {cd.get('load_dc', '-')} A"),
-                                        (cd.get('url_bcl'), f"Set BCL: {cd.get('set_bcl', '-')}"),
-                                        (cd.get('url_cap'), f"Set Capacity: {cd.get('set_cap', '-')}"),
-                                        (cd.get('url_mod'), f"Module Kontroler: {cd.get('mod_rusak', '-')}"),
-                                        (cd.get('url_gen_v'), f"Tegangan Out Genset: {cd.get('gen_v', '-')} V"),
-                                        (cd.get('url_gen_i'), f"Load Arus Genset: {cd.get('gen_i', '-')} A"),
-                                        (cd.get('url_gen_ats'), f"Panel ATS: {cd.get('gen_ats', '-')}"),
-                                        (cd.get('url_gen_issue'), f"Kondisi Mesin: {cd.get('gen_issue', '-')}"),
-                                        (cd.get('url_gen_hm'), f"Hour Meter: {cd.get('gen_hm', '-')} HM"),
-                                        (cd.get('url_gen_bbm'), f"Sisa BBM: {cd.get('gen_bbm', '-')} Liter")
-                                    ]
-                                    ada_foto = False
-                                    for u_ev, cap_ev in eviden_list:
-                                        if u_ev:
-                                            ada_foto = True
-                                            tampilkan_grid_foto([u_ev], f"📌 {cap_ev}")
-                                    if not ada_foto: st.write("Belum ada foto parameter pengukuran pada laporan ini.")
-                                else:
-                                    st.write("Tidak ada parameter pengukuran yang dilaporkan.")
-                        else:
-                            st.warning("⏱️ Data di bawah ini direkam menggunakan Form Versi Lama (sebelum ada pemisahan layout).")
-                            st.markdown(f"**👨‍🔧 Pelaksana (Teknisi):** {r.get('teknisi', '-')} &nbsp;&nbsp;|&nbsp;&nbsp; **⚡ Beban Load:** {r.get('total_load', '-')} A")
-                            st.markdown(f"**🔧 Action Dikerjakan:** {r.get('action', '-')}")
-                            if r.get('sparepart'): st.warning(f"**📦 Sparepart Diganti:** {r['sparepart']}")
-                            if r.get('remark'): st.info(f"**📝 Remark:** {r['remark']}")
-                            st.markdown("<br>", unsafe_allow_html=True)
-                            
-                            ltab1, ltab2, ltab3, ltab4, ltab5 = st.tabs(["🏗️ 1. Fisik", "☀️ 2. Panel SPS", "🔌 3. Recti & Genset", "🔋 4. Baterai & Gnd", "📂 5. Datalog"])
-                            with ltab1:
-                                st.write(f"- Kondisi Site: {r.get('site_cond', '-')} | Tower: {r.get('tower_cond', '-')} | Shading: {r.get('shading_status', '-')}")
-                                tampilkan_grid_foto(r.get('url_sites'), "📸 View Site")
-                                tampilkan_grid_foto(r.get('url_shadings'), "📸 Shading")
-                                tampilkan_grid_foto(r.get('extras_fisik'), "📸 Tambahan")
-                            with ltab2:
-                                st.write(f"**Status Panel:** {r.get('status_panel', '-')} ({r.get('jml_panel_rusak', 0)} Rusak) | **Merk Panel:** {r.get('merk_panel', '-')}")
-                                st.write(f"**Status SCC:** {r.get('status_scc', '-')} ({r.get('jml_scc_nok', 0)} Rusak) | **Merk SCC:** {r.get('merk_scc', '-')}")
-                                for p in r.get('panel_data', []):
-                                    st.markdown(f"**{p.get('Panel', '-')}** | Voc: {p.get('Voc','-')}V | Isc: {p.get('Isc','-')}A")
-                                    cb, ca = st.columns(2)
-                                    with cb: tampilkan_grid_foto(p.get('URL_Before') or p.get('URLs_Before'), "📸 KONDISI PANEL")
-                                    with ca: tampilkan_grid_foto(p.get('URL_After') or p.get('URLs_After'), "✨ PENGUKURAN")
-                                    st.divider()
-                                tampilkan_grid_foto(r.get('extras_panel'), "📸 Tambahan Panel")
-                            with ltab3:
-                                c_p1, c_p2 = st.columns(2)
-                                with c_p1:
-                                    st.write(f"**PLN:** {r.get('pln_status', '-')} | **Rectifier:** {r.get('rect_brand', '-')} ({r.get('rect_out_v', '-')}V)")
-                                    st.write(f"**Possibility PSB:** {r.get('possibility_psb', '-')} | **Jarak PLN:** {r.get('jarak_pln', '-')}")
-                                    tampilkan_grid_foto(r.get('url_rects'), "📸 Rectifier")
-                                with c_p2:
-                                    st.write(f"**Genset:** {r.get('genset_status', '-')} | **BBM:** {r.get('fuel_pct', '-')}%")
-                                    tampilkan_grid_foto(r.get('url_gensets'), "📸 Genset")
-                                st.divider()
-                                tampilkan_grid_foto(r.get('extras_elektrikal'), "📸 Tambahan Mesin/Elektrikal")
-                            with ltab4:
-                                st.markdown("### 🔋 Bank Baterai")
-                                st.write(f"**Status Baterai Keseluruhan:** {r.get('status_battery', '-')} ({r.get('jml_bat_rusak', 0)} Rusak) | **Merk Baterai:** {r.get('tipe_battery', '-')}")
-                                for b in r.get('battery_data', []):
-                                    with st.container(border=True):
-                                        bc1, bc2 = st.columns([2, 1])
-                                        with bc1:
-                                            st.markdown(f"**{b.get('Baterai', 'Baterai')}**")
-                                            st.write(f"🔹 **Voltase:** {b.get('Voltase', '-') } V  |  🌡 **Load Charging:** {b.get('Suhu', '-') } A")
-                                            st.write(f"🔍 **Kondisi Fisik:** {b.get('Kondisi', '-')}")
-                                        bat_urls = b.get('URL_Fotos') or b.get('URL_Foto')
-                                        if bat_urls:
-                                            st.markdown("")
-                                            tampilkan_grid_foto(bat_urls, "📸 Dokumentasi Baterai")
-                                    st.markdown("")
-                                st.markdown("---")
-                                st.markdown("### 🌍 Sistem Grounding")
-                                st.write(f"⚡ **Tahanan Grounding:** {r.get('earth_ohm', '-')} Ohm")
-                                tampilkan_grid_foto(r.get('url_grds'), "📸 Foto Grounding")
-                                tampilkan_grid_foto(r.get('extras_baterai'), "📸 Tambahan Baterai & Grounding")
-                            with ltab5:
-                                st.markdown("📂 **Datalog Universal yang Tersimpan:**")
-                                dls = r.get('datalog_files', [])
-                                if dls:
-                                    for dl in dls: st.markdown(f"- 🔗 [{dl['name']}]({dl['url']})")
-                                else: st.info("Tidak ada file datalog diunggah pada site ini.")
-    
-                        if st.session_state['role'] == 'Admin':
-                            st.markdown("<br>", unsafe_allow_html=True)
-                            with st.container(border=True):
-                                if is_project and r.get('proj_data', {}).get('jenis_project') == 'PO':
-                                    st.markdown("<h4 style='color: var(--primary-color);'>🛠 UPDATE PROGRESS PROJECT & FOTO SUSULAN</h4>", unsafe_allow_html=True)
-                                    st.info("💡 Update progress tabel bisa dilakukan di menu Executive Project Dashboard.")
-                                else:
-                                    st.markdown("<h4 style='color: var(--primary-color);'>🛠 REVISI NAMA SITE / FME</h4>", unsafe_allow_html=True)
-                                    ce1, ce2 = st.columns(2)
-                                    with ce1: new_sreg = st.text_input("Edit Nama Site", r.get('site_name',''), key=f"esreg_{i}")
-                                    with ce2: new_freg = st.text_input("Edit Nama FME / Tim", r.get('teknisi',''), key=f"efreg_{i}")
-                                    
-                                    if st.button("💾 Simpan Perubahan", key=f"breg_{i}"):
-                                        with st.spinner("Menyimpan..."):
-                                            r['site_name'], r['teknisi'] = new_sreg, new_freg
-                                            sheet = connect_gsheets(r.get('_sheet', 'Report Preventive'))
-                                            if sheet:
-                                                sheet.update_cell(r.get('_row', i + 2), 2, new_sreg)
-                                                sheet.update_cell(r.get('_row', i + 2), 4, new_freg)
-                                                sheet.update_cell(r.get('_row', i + 2), 6, json.dumps(r))
-                                                fetch_data_from_gsheets.clear() 
-                                        st.success("✅ REVISI BERHASIL!")
-                                        st.rerun()
+                _ux_laporan_card(i)
 # =========================================================================
 # MENU 3: EXCEL LIVE-EDITOR (MONITORING IMPROVEMENT)
 # =========================================================================
@@ -16843,7 +16941,11 @@ elif menu == "📋 Program NOP & Task Force":
                     and (not q_ha.strip() or q_ha.strip().lower() in f"{h['site_id']} {h['site_name']} {h['lokasi']} {h['kategori']} {h['keterangan']}".lower())
                 ]
 
-                for idx_h, ha in enumerate(reversed(ha_filtered)):
+                _ha_rev = list(reversed(ha_filtered))
+                _ha_n = int(st.session_state.get("ha_pbu_show_n", 15))
+                if len(_ha_rev) > _ha_n:
+                    st.caption(f"⚡ Mode ringan: menampilkan {_ha_n} dari {len(_ha_rev)} laporan terbaru. Gunakan pencarian/filter atau tombol di bawah untuk melihat lainnya.")
+                for idx_h, ha in enumerate(_ha_rev[:_ha_n]):
                     border_c = "#10B981" if ("normal" in ha["status"].lower()) else ("#F59E0B" if "terbatas" in ha["status"].lower() else "#EF4444")
                     with st.container(border=True):
                         st.markdown(f"""
@@ -16915,6 +17017,11 @@ elif menu == "📋 Program NOP & Task Force":
                                                 if gsheet_overwrite_ws("Hard_Access_PBU", df_old_u):
                                                     st.success("✅ Data arsip lama berhasil diperbarui!")
                                                     st.rerun()
+
+                if len(_ha_rev) > _ha_n:
+                    if st.button(f"⬇️ Muat {min(15, len(_ha_rev) - _ha_n)} laporan berikutnya", key="ha_pbu_more", use_container_width=True):
+                        st.session_state["ha_pbu_show_n"] = _ha_n + 15
+                        st.rerun()
 
                 if is_admin_ha:
                     with st.expander("🗂️ Live Editor Tabel Database `Site Hard Akses` (Admin)", expanded=False):
@@ -18416,7 +18523,11 @@ elif menu == "🚧 Form & Peta Hard Akses":
                 and (not q_g_txt.strip() or q_g_txt.strip().lower() in f"{h['site_id']} {h['site_name']} {h['lokasi']} {h['kendaraan']} {h['kategori']} {h['keterangan']}".lower())
             ]
 
-            for idx_g, ha in enumerate(reversed(ha_gal)):
+            _hg_rev = list(reversed(ha_gal))
+            _hg_n = int(st.session_state.get("ha_gal_show_n", 15))
+            if len(_hg_rev) > _hg_n:
+                st.caption(f"⚡ Mode ringan: menampilkan {_hg_n} dari {len(_hg_rev)} laporan terbaru. Gunakan pencarian/filter atau tombol di bawah untuk melihat lainnya.")
+            for idx_g, ha in enumerate(_hg_rev[:_hg_n]):
                 st_l = ha["status"].lower()
                 bc = "#10B981" if ("normal" in st_l) else ("#F59E0B" if ("terbatas" in st_l or "moda" in st_l) else "#EF4444")
                 with st.container(border=True):
@@ -18477,6 +18588,11 @@ elif menu == "🚧 Form & Peta Hard Akses":
                                         if gsheet_overwrite_ws("Site Hard Akses", df_u):
                                             st.success("✅ Data Hard Akses berhasil diperbarui!")
                                             st.rerun()
+
+            if len(_hg_rev) > _hg_n:
+                if st.button(f"⬇️ Muat {min(15, len(_hg_rev) - _hg_n)} laporan berikutnya", key="ha_gal_more", use_container_width=True):
+                    st.session_state["ha_gal_show_n"] = _hg_n + 15
+                    st.rerun()
 
             if is_admin_sha and not df_sha_raw.empty:
                 with st.expander("🗂️ Live Editor Massal Sheet `Site Hard Akses` (Admin)", expanded=False):
