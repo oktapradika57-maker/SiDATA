@@ -4994,6 +4994,14 @@ def _sihd_secret(name, default=""):
     except Exception:
         return default
 
+import threading as _thr
+_SIHD_TLS = _thr.local()
+
+def _sihd_ss():
+    """Penyimpan status: st.session_state untuk sesi pengguna; dict biasa untuk worker sinkron latar belakang (thread tanpa sesi)."""
+    d = getattr(_SIHD_TLS, "ss", None)
+    return d if d is not None else st.session_state
+
 SIHD_ENOM_URL_DEFAULT = "https://mbpkalimantan.enomarea4.com/"
 SIHD_ENOM_EP_DEFAULT = "https://mbpkalimantan.enomarea4.com/data.json"
 SIHD_ENOM_USER_DEFAULT = _sihd_secret("ENOM_USER", "enom")
@@ -5076,7 +5084,8 @@ def _sihd_dt_from_downtime(val, now=None):
     return None
 
 COLS_SIHD_TD = ["Episode_ID", "Site_ID", "Site_Name", "NOP", "Cluster", "Status", "Tanggal_Down", "Down_Sejak", "First_Seen", "Last_Seen",
-                "Cleared_At", "Aging_Portal", "RCA_Portal", "Tiket", "Info_Portal", "Penyebab_HD", "Kondisi_HD", "HD_PIC", "Remark_Updated_At", "Sumber"]
+                "Cleared_At", "Aging_Portal", "RCA_Portal", "Tiket", "Info_Portal", "Penyebab_HD", "Kondisi_HD", "HD_PIC", "Remark_Updated_At", "Sumber",
+                "Down_Asli", "Zona_Portal", "Data_Portal_At", "Durasi_Menit"]
 COLS_SIHD_PL = ["Waktu", "HD", "Sumber", "Hasil", "Jumlah_Site", "Baru", "Kembali_UP", "Hash", "Pesan"]
 SIHD_TD_CFG = {"sheet": "SiHD_Site_Terdampak", "cols": COLS_SIHD_TD, "key": "Episode_ID", "p": "sihd_td"}
 SIHD_PL_CFG = {"sheet": "SiHD_Pull_Log", "cols": COLS_SIHD_PL, "key": "", "p": "sihd_pl"}
@@ -5093,7 +5102,7 @@ _SIHD_TD_FAIL_BACKOFF = 180       # detik: jeda tarik otomatis setelah gagal
 # ---------------------------------------------------------------------------
 def _sihd_tbl_load(cfg, force=False):
     p, cols, key = cfg["p"], cfg["cols"], cfg["key"]
-    ss = st.session_state
+    ss = _sihd_ss()
     if (not force) and isinstance(ss.get(p + "_df"), pd.DataFrame) and ss.get(p + "_loaded"):
         return ss[p + "_df"].copy()
     try:
@@ -5135,7 +5144,7 @@ def _sihd_tbl_append(cfg, recs):
     if not recs:
         return True
     p, cols = cfg["p"], cfg["cols"]
-    ss = st.session_state
+    ss = _sihd_ss()
     try:
         ws, head_ws = _gs_cached_ws_and_head(cfg["sheet"], tuple(cols))
         head_live = ss.get(p + "_head") or list(head_ws)
@@ -5178,7 +5187,7 @@ def _sihd_tbl_update(cfg, updates, expected=None, detail=False):
     if not updates:
         return out if detail else True
     p, cols, key = cfg["p"], cfg["cols"], cfg["key"]
-    ss = st.session_state
+    ss = _sihd_ss()
     expected = expected or {}
     try:
         ws, head_ws = _gs_cached_ws_and_head(cfg["sheet"], tuple(cols))
@@ -5276,9 +5285,24 @@ def _sihd_td_is_valid_empty_json(jd):
         return bool(lists) and all(len(v) == 0 for v in lists)
     return False
 
-def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, attempts=2, timeout=(6, 25), allow_insecure=False, _sleep=None):
+def _sihd_hdr_dt_wib(s):
+    """Header HTTP (Date / Last-Modified, selalu GMT) ➔ datetime naive WIB (UTC+7). None bila tak terbaca."""
+    try:
+        from email.utils import parsedate_to_datetime
+        d = parsedate_to_datetime(str(s))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        return (d.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=7)).replace(tzinfo=None)
+    except Exception:
+        return None
+
+def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, attempts=2, timeout=(6, 25), allow_insecure=False,
+                  ssl_fallback=True, _sleep=None):
     """Tarik data site down dari ENOM. Return (raw_records(list[dict]) | None, diag).
-    diag: ok, message, hint, tried[list], status, source_url, fmt, elapsed, meta{updated,total}, hash, empty(bool), preview."""
+    Strategi berurutan (berhenti di yang pertama berhasil): GET + Basic Auth ➔ login form/JSON ➔ tanpa auth ➔ telusuri link/endpoint umum di halaman portal.
+    Sertifikat SSL bermasalah: bila ssl_fallback, otomatis dicoba ulang tanpa verifikasi (ditandai di diag['ssl_bypassed']) agar tarikan tidak putus.
+    diag: ok, message, hint, tried[list], status, source_url, fmt, elapsed, meta{updated,total}, hash, empty(bool), preview,
+          ssl_bypassed, srv_date, srv_modified (header HTTP), strategy."""
     sleep = _sleep or time.sleep
     base = str(base_url or SIHD_ENOM_URL_DEFAULT).strip().rstrip("/")
     ep = str(endpoint or "").strip() or (base + "/data.json")
@@ -5286,30 +5310,52 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
     username = SIHD_ENOM_USER_DEFAULT if username is None else username
     password = SIHD_ENOM_PASS_DEFAULT if password is None else password
     diag = {"ok": False, "message": "", "hint": "", "tried": [], "status": None, "source_url": ep, "fmt": "", "elapsed": 0.0,
-            "meta": {"updated": "", "total": None}, "hash": "", "empty": False, "preview": ""}
+            "meta": {"updated": "", "total": None}, "hash": "", "empty": False, "preview": "",
+            "ssl_bypassed": False, "srv_date": "", "srv_modified": "", "strategy": ""}
     t0 = time.time()
     last_err = ""
+    vstate = {"verify": not allow_insecure}                      # bertahan antar-percobaan: sekali ketahuan SSL bermasalah, tidak diulang
     for attempt in range(1, max(1, int(attempts)) + 1):
         sess = requests.Session()
         sess.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*;q=0.8",
+            "Accept": "application/json, text/html, application/xhtml+xml, */*;q=0.8",
             "Accept-Language": "id-ID,id;q=0.9,en;q=0.8",
             "Cache-Control": "no-cache, no-store, max-age=0", "Pragma": "no-cache",       # ➔ hindari data basi dari cache/CDN
             "Referer": base + "/",
         })
-        verify = not allow_insecure
         if username and password:
             sess.auth = (username, password)                                              # Basic Auth langsung (aman bila portal tak memakainya)
 
         def _req(method, url, **kw):
             kw.setdefault("timeout", timeout)
             kw.setdefault("allow_redirects", True)
-            kw.setdefault("verify", verify)
-            return sess.request(method, url, **kw)
+            kw["verify"] = vstate["verify"]
+            try:
+                return sess.request(method, url, **kw)
+            except requests.exceptions.SSLError as e_s:
+                if not (vstate["verify"] and ssl_fallback):
+                    raise
+                vstate["verify"], kw["verify"] = False, False
+                diag["ssl_bypassed"] = True
+                diag["tried"].append(f"#{attempt} SSL portal tidak valid ({str(e_s)[:70]}) ➔ dicoba ulang tanpa verifikasi sertifikat")
+                try:
+                    import urllib3
+                    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+                except Exception:
+                    pass
+                return sess.request(method, url, **kw)
 
         def _bust(url):
             return url + ("&" if "?" in url else "?") + "_t=" + str(int(time.time() * 1000))
+
+        def _note(resp):
+            try:
+                hd_ = getattr(resp, "headers", None) or {}
+                g = lambda k: (hd_.get(k) or hd_.get(k.lower()) or "")
+                diag["srv_date"], diag["srv_modified"] = str(g("Date")), str(g("Last-Modified"))
+            except Exception:
+                pass
 
         def _parse(resp, url_lbl):
             ct = (resp.headers.get("Content-Type") or "").lower()
@@ -5343,6 +5389,13 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
                             return tb.to_dict(orient="records"), "HTML Table", False, {"updated": "", "total": None}, txt
                 except Exception:
                     pass
+            for m_js in re.finditer(r"\[\s*\{[^\]]{30,80000}\}\s*\]", txt):                 # array JSON tertanam di <script>
+                try:
+                    recs, jpath = _sihd_find_best_records_in_json(json.loads(m_js.group(0)))
+                    if recs:
+                        return recs, f"Script JSON ({jpath})", False, {"updated": "", "total": None}, txt
+                except Exception:
+                    continue
             if not diag["preview"] and txt:
                 diag["preview"] = f"HTTP {getattr(resp, 'status_code', '?')} ({ct}) | {txt[:240]}"
             return None, "", False, {}, txt
@@ -5396,15 +5449,61 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
                                 return True
                         except Exception:
                             return True
+                except requests.exceptions.SSLError:
+                    raise
                 except Exception:
                     continue
             return False
 
+        def _discover(home_html, home_url):
+            """Telusuri link/endpoint yang mungkin berisi data (dari halaman portal + alamat umum). Return (recs, fmt, empty, meta, url) atau None."""
+            def _links(html_txt, cur):
+                cur_u = cur if str(cur or "").startswith(base) else base + "/"
+                out_l = []
+                for m_lk in re.finditer(r'(?:href|src|url|fetch|open)\s*[=:(]\s*["\']([^"\']+)["\']', html_txt or "", flags=re.I):
+                    u = urllib.parse.urljoin(cur_u, m_lk.group(1))
+                    if (u.startswith(base) and re.search(r"data\.json|down|site|export|xls|api|json|csv", u, flags=re.I)
+                            and not re.search(r"\.(css|js|png|jpe?g|gif|svg|ico|woff2?)(\?|$)", u, flags=re.I) and u not in out_l and u != ep):
+                        out_l.append(u)
+                return out_l
+            urls = [base + "/"] + _links(home_html, home_url)
+            for std in ("/data.json", "/site-down", "/sitedown", "/api/sitedown", "/api/site-down", "/api/data"):
+                if base + std not in urls and base + std != ep:
+                    urls.append(base + std)
+            k, home_scanned = 0, bool(home_html)
+            while k < len(urls) and k < 10:
+                u = urls[k]
+                k += 1
+                try:
+                    rr = _req("GET", _bust(u))
+                    diag["tried"].append(f"#{attempt} TELUSURI {u} [{rr.status_code}] ({len(rr.content or b'')} B)")
+                    if rr.status_code < 400:
+                        got = _parse(rr, u)
+                        if got[0] is not None:
+                            _note(rr)
+                            return got[0], got[1], got[2], got[3], u
+                        if u == base + "/" and not home_scanned:                     # halaman depan portal: ambil link-nya & periksa berikutnya
+                            home_scanned = True
+                            urls[k:k] = [x for x in _links(getattr(rr, "text", "") or "", getattr(rr, "url", "")) if x not in urls]
+                except requests.exceptions.SSLError:
+                    raise
+                except requests.exceptions.RequestException as e_d:
+                    diag["tried"].append(f"#{attempt} TELUSURI {u} ERR {type(e_d).__name__}")
+            return None
+
         try:
             r1 = _req("GET", _bust(ep))
+            if r1.status_code in (400, 404):                    # beberapa server menolak parameter anti-cache ➔ coba alamat polos
+                r1b = _req("GET", ep)
+                diag["tried"].append(f"#{attempt} GET {ep} (tanpa _t) [{r1b.status_code}]")
+                if r1b.status_code < 400:
+                    r1 = r1b
             diag["status"] = r1.status_code
+            _note(r1)
             diag["tried"].append(f"#{attempt} GET {ep} [{r1.status_code}] ({len(r1.content or b'')} B)")
             recs, fmt, is_empty, meta, txt = (None, "", False, {}, "")
+            strategy = "Basic Auth" if (username and password) else "Langsung"
+            html_home = ""
             if r1.status_code == 200:
                 recs, fmt, is_empty, meta, txt = _parse(r1, ep)
                 if recs is None and ("password" in txt.lower() or "<form" in txt.lower()):       # dialihkan ke halaman login
@@ -5413,8 +5512,12 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
                         diag["status"] = r2.status_code
                         diag["tried"].append(f"#{attempt} GET (setelah login) {ep} [{r2.status_code}]")
                         if r2.status_code == 200:
+                            _note(r2)
                             recs, fmt, is_empty, meta, txt = _parse(r2, ep)
-            elif r1.status_code in (401, 403):
+                            strategy = "Login form"
+                elif recs is None:
+                    html_home = txt
+            elif r1.status_code in (400, 401, 403):
                 diag["hint"] = "Login ditolak (401/403): periksa user & password di Pengaturan sumber."
                 r0 = _req("GET", base + "/")
                 diag["tried"].append(f"GET {base}/ [{r0.status_code}]")
@@ -5423,7 +5526,20 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
                     diag["status"] = r2.status_code
                     diag["tried"].append(f"#{attempt} GET (setelah login) {ep} [{r2.status_code}]")
                     if r2.status_code == 200:
+                        _note(r2)
                         recs, fmt, is_empty, meta, txt = _parse(r2, ep)
+                        strategy = "Login form"
+                if recs is None and sess.auth:                                                  # mungkin endpoint publik & header Authorization justru ditolak
+                    sess.auth = None
+                    sess.headers.pop("Authorization", None)
+                    r3 = _req("GET", _bust(ep))
+                    diag["tried"].append(f"#{attempt} GET tanpa auth {ep} [{r3.status_code}]")
+                    if r3.status_code == 200:
+                        _note(r3)
+                        recs, fmt, is_empty, meta, txt = _parse(r3, ep)
+                        strategy = "Tanpa auth"
+                        if recs is not None:
+                            diag["status"] = 200
             elif r1.status_code == 404:
                 diag["hint"] = "Alamat data.json tidak ditemukan (404): periksa Endpoint di Pengaturan sumber."
             elif r1.status_code >= 500 or r1.status_code == 429:
@@ -5431,21 +5547,29 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
                 if attempt < attempts:
                     sleep(2.0 * attempt)
                     continue
+            if recs is None and r1.status_code < 500 and r1.status_code != 429:             # strategi cadangan: telusuri halaman portal & alamat umum
+                got = _discover(html_home, r1.url or ep)
+                if got:
+                    recs, fmt, is_empty, meta, u_hit = got
+                    diag["source_url"] = u_hit
+                    diag["status"] = 200
+                    strategy = "Telusuri: " + u_hit.replace(base, "") if u_hit.startswith(base) else "Telusuri"
             if recs is not None:
-                diag.update({"ok": True, "fmt": fmt, "empty": bool(is_empty), "meta": meta or {"updated": "", "total": None}, "elapsed": round(time.time() - t0, 1)})
+                diag.update({"ok": True, "fmt": fmt, "empty": bool(is_empty), "meta": meta or {"updated": "", "total": None},
+                             "elapsed": round(time.time() - t0, 1), "strategy": strategy})
                 try:
                     _hs = json.dumps(recs, sort_keys=True, default=str, ensure_ascii=False)
                 except Exception:
                     _hs = str(recs)
                 diag["hash"] = _hl.md5(_hs[:3_000_000].encode("utf-8", errors="ignore")).hexdigest()[:12]
-                diag["message"] = f"Berhasil membaca portal ({fmt})."
+                diag["message"] = f"Berhasil membaca portal ({fmt})." + (" ⚠️ Sertifikat SSL portal tidak valid — ditarik tanpa verifikasi." if diag["ssl_bypassed"] else "")
                 return recs, diag
             if not last_err:
                 last_err = diag["hint"] or "Isi respon belum dikenali sebagai daftar site down."
             break                                          # respon jelas tapi tak terbaca ➔ retry tidak membantu
         except requests.exceptions.SSLError as e_ssl:
             last_err = f"Sertifikat SSL portal bermasalah ({str(e_ssl)[:80]})"
-            diag["hint"] = "Aktifkan 'Izinkan sertifikat SSL bermasalah' di Pengaturan sumber bila portal memang memakai sertifikat internal."
+            diag["hint"] = "Aktifkan 'Tetap tarik walau sertifikat SSL portal bermasalah' di Pengaturan sumber."
             diag["tried"].append(f"#{attempt} SSL ERROR")
             break
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e_net:
@@ -5482,6 +5606,81 @@ def _sihd_td_rec_sid(rec):
             return m.group(1)
     return ""
 
+# ---------------------------------------------------------------------------
+# Kalibrasi jam portal ➔ WIB. Portal bisa memakai zona waktu berbeda (UTC/WITA/WIT) — jam down mentah jadi "selisih".
+# Cara kerja: Occur Time + Aging = jam portal saat data dibuat. Dibandingkan dengan waktu NYATA data dibuat (header HTTP
+# Last-Modified/Date, selalu GMT) ➔ selisihnya = zona waktu portal (bilangan bulat jam). Hanya dikoreksi bila konsisten.
+# ---------------------------------------------------------------------------
+SIHD_TZ_CHOICES = {"Otomatis (disarankan)": "auto", "WIB (UTC+7)": 0, "WITA (UTC+8)": 1, "WIT (UTC+9)": 2, "UTC / GMT": -7}
+_SIHD_TZ_ALLOWED = (-7, 0, 1, 2)             # selisih jam portal terhadap WIB yang masuk akal
+_SIHD_TZ_NAME = {0: "WIB", 1: "WITA", 2: "WIT", -7: "UTC"}
+
+def _sihd_has_date(v):
+    return bool(re.search(r"\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}-\d{2}-\d{2}", str(v or "").lower()))
+
+def _sihd_tz_label(off_h):
+    nm = _SIHD_TZ_NAME.get(int(off_h), f"WIB{int(off_h):+d}")
+    return nm if off_h == 0 else f"{nm} (jam portal {'lebih cepat' if off_h > 0 else 'lebih lambat'} {abs(int(off_h))} j dari WIB ➔ dikoreksi)"
+
+def sihd_td_calibrate(df_raw, ref_wib, tz_mode="auto", tz_last=None, meta_updated="", ref_exact=False):
+    """Tentukan selisih jam portal terhadap WIB. Return dict: offset_h (portal − WIB), confident, method, n, spread_min, label, unit."""
+    info = {"offset_h": 0, "confident": False, "method": "tidak ada", "n": 0, "spread_min": None, "skew_min": None, "unit": "", "label": "WIB (dianggap sama)", "data_time": ""}
+    manual = tz_mode if (isinstance(tz_mode, (int, float)) and not isinstance(tz_mode, bool)) else None
+    resid_max = 20 * 60 if ref_exact else 10 * 60
+    best = None
+    upd_dt = None
+    samples = []
+    if isinstance(df_raw, pd.DataFrame) and not df_raw.empty and "Waktu_Down" in df_raw.columns:
+        for _, r in df_raw.iterrows():
+            wd = r.get("Waktu_Down")
+            if not _sihd_has_date(wd):
+                continue
+            try:
+                a = float(r.get("Aging_Days"))
+            except Exception:
+                continue
+            dt = _sihd_dt_from_downtime(wd, ref_wib)
+            if dt is None or not (a > 0):
+                continue
+            samples.append((dt, a))
+    if samples:
+        import statistics as _stat
+        for unit, mult in (("hari", 1.0), ("jam", 1.0 / 24.0), ("menit", 1.0 / 1440.0)):
+            sk = [((dt + datetime.timedelta(days=a * mult)) - ref_wib).total_seconds() for dt, a in samples]
+            med = _stat.median(sk)
+            mad = _stat.median([abs(x - med) for x in sk])
+            if best is None or mad < best[0] - 1e-6:
+                best = (mad, med, unit)
+    if best is not None:
+        mad, med, unit = best
+        off = int(round(med / 3600.0))
+        resid = abs(med - off * 3600.0)
+        info.update({"n": len(samples), "spread_min": round(mad / 60.0, 1), "skew_min": round(med / 60.0, 1), "unit": unit})
+        if mad <= 20 * 60 and resid <= resid_max and off in _SIHD_TZ_ALLOWED:
+            info.update({"offset_h": off, "confident": True, "method": "Occur Time + Aging"})
+    if manual is not None:
+        info.update({"offset_h": int(manual), "confident": True, "method": "manual"})
+    elif not info["confident"] and meta_updated and _sihd_has_date(meta_updated):
+        u_dt = _sihd_dt_from_downtime(meta_updated, ref_wib)
+        if u_dt is not None:
+            sk = (u_dt - ref_wib).total_seconds()
+            off = int(round(sk / 3600.0))
+            upd_dt = u_dt
+            if abs(sk - off * 3600.0) <= resid_max and off in _SIHD_TZ_ALLOWED:
+                info.update({"offset_h": off, "confident": True, "method": "waktu data portal", "skew_min": round(sk / 60.0, 1)})
+    if not info["confident"] and tz_last is not None:
+        info.update({"offset_h": int(tz_last), "confident": False, "method": "dipakai dari tarikan sebelumnya"})
+    info["label"] = _sihd_tz_label(info["offset_h"]) + (" · manual" if manual is not None else "") + ("" if info["confident"] else (" · belum pasti" if info["method"] != "tidak ada" else " · tidak bisa dipastikan (data tanpa Aging)"))
+    try:                                                       # jam saat data portal DIBUAT (WIB) ➔ dasar mengukur 'basi' tidaknya data portal
+        sh_ = datetime.timedelta(hours=int(info["offset_h"]))
+        if best is not None:
+            info["data_time"] = (ref_wib + datetime.timedelta(seconds=best[1]) - sh_).strftime("%Y-%m-%d %H:%M")
+        elif upd_dt is not None:
+            info["data_time"] = (upd_dt - sh_).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        pass
+    return info
+
 def _sihd_td_fmt_age(dt, now):
     if dt is None:
         return ""
@@ -5490,10 +5689,12 @@ def _sihd_td_fmt_age(dt, now):
     h, m = divmod(rem, 60)
     return f"{d}h {h:02d}j {m:02d}m" if d else f"{h}j {m:02d}m"
 
-def sihd_td_normalize(raw_records, site_master=None, now=None):
-    """Raw record portal ➔ DataFrame 1 baris/site: Site_ID, Site_Name, NOP, Cluster, Down_Sejak, Aging, RCA, Tiket, Info."""
+def sihd_td_normalize(raw_records, site_master=None, now=None, tz_mode="auto", ref_now=None, tz_last=None, meta_updated="", ref_exact=False):
+    """Raw record portal ➔ DataFrame 1 baris/site: Site_ID, Site_Name, NOP, Cluster, Down_Sejak (WIB, sudah dikoreksi), Down_Asli (jam mentah portal),
+    Aging, RCA, Tiket, Info. Kalibrasi zona waktu ada di df.attrs['calib']. ref_now = waktu NYATA data portal dibuat (WIB)."""
     now = now or datetime.datetime.now()
-    cols = ["Site_ID", "Site_Name", "NOP", "Cluster", "Down_Sejak", "Aging", "RCA", "Tiket", "Info"]
+    ref = ref_now or now
+    cols = ["Site_ID", "Site_Name", "NOP", "Cluster", "Down_Sejak", "Down_Asli", "Aging", "RCA", "Tiket", "Info"]
     if not raw_records:
         return pd.DataFrame(columns=cols)
     # info "terdampak/affected" per site dari record mentah (tidak dibawa ekstraktor standar)
@@ -5514,9 +5715,14 @@ def sihd_td_normalize(raw_records, site_master=None, now=None):
                         aid = _norm_site_id(m_id)
                         if aid and aid != sid and aid in site_master and aid not in aff.setdefault(sid, []):
                             aff[sid].append(aid)
+    _m0 = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     df = _sihd_extract_sitedown_from_records([r for r in raw_records if isinstance(r, dict)])
+    _m1 = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     if df is None or df.empty:
         return pd.DataFrame(columns=cols)
+    synth = df["Waktu_Down"].astype(str).isin([_m0, _m1])                    # portal tak punya kolom waktu ➔ ekstraktor mengisi "sekarang" (bukan data nyata)
+    cal = sihd_td_calibrate(df[~synth], ref, tz_mode, tz_last, meta_updated, ref_exact)
+    shift = datetime.timedelta(hours=int(cal["offset_h"]))
     by_sid = {}
     for _, r in df.iterrows():
         sid = _clean_cell_str(r.get("Site_ID"))
@@ -5533,11 +5739,20 @@ def sihd_td_normalize(raw_records, site_master=None, now=None):
         nop = sm.get("NOP") or _sihd_nop_from_text(r0.get("NOP_Web"), r0.get("Cluster_Web"))
         if not nop and _clean_cell_str(r0.get("NOP_Web")):
             nop = sihd_norm_nop(r0.get("NOP_Web"))
-        dts = [_sihd_dt_from_downtime(r.get("Waktu_Down"), now) for r in rs]
-        dts = [d for d in dts if d is not None]
+        dts, asli = [], []
+        for r in rs:
+            wd = r.get("Waktu_Down")
+            d_ = _sihd_dt_from_downtime(wd, ref)
+            if d_ is None:
+                continue
+            if _sihd_has_date(wd) and str(wd) not in (_m0, _m1):
+                d_ = d_ - shift                                              # jam mentah portal ➔ WIB
+            dts.append(d_)
+            asli.append(_clean_cell_str(wd))
         dt = min(dts) if dts else None
-        if dt is not None and dt > now:
-            dt = now
+        wall = datetime.datetime.now()
+        if dt is not None and dt > wall:
+            dt = wall
         tkts = []
         for r in rs:
             t = _clean_cell_str(r.get("Tiket_Incident"))
@@ -5559,7 +5774,8 @@ def sihd_td_normalize(raw_records, site_master=None, now=None):
             "Site_ID": sid, "Site_Name": _clean_cell_str(r0.get("Site_Name")) or sm.get("Site_Name", "") or sid,
             "NOP": nop or SIHD_NOP_UNMAPPED, "Cluster": _clean_cell_str(r0.get("Cluster_Web")) or sm.get("Sub_Cluster", ""),
             "Down_Sejak": dt.strftime("%Y-%m-%d %H:%M") if dt else "",
-            "Aging": _sihd_td_fmt_age(dt, now) if dt else _clean_cell_str(r0.get("Aging_Fmt")),
+            "Down_Asli": (asli[dts.index(min(dts))] if dts else "")[:40],
+            "Aging": _sihd_td_fmt_age(dt, wall) if dt else _clean_cell_str(r0.get("Aging_Fmt")),
             "RCA": _clean_cell_str(r0.get("RCA")) if _clean_cell_str(r0.get("RCA")) not in ("-",) else "",
             "Tiket": " / ".join(tkts), "Info": " · ".join(info)[:240],
         })
@@ -5575,9 +5791,11 @@ def sihd_td_normalize(raw_records, site_master=None, now=None):
             have.add(aid)
             sm = site_master.get(aid, {})
             out.append({"Site_ID": aid, "Site_Name": sm.get("Site_Name", "") or aid, "NOP": sm.get("NOP") or SIHD_NOP_UNMAPPED,
-                        "Cluster": sm.get("Sub_Cluster", ""), "Down_Sejak": pr["Down_Sejak"], "Aging": pr["Aging"], "RCA": pr["RCA"],
+                        "Cluster": sm.get("Sub_Cluster", ""), "Down_Sejak": pr["Down_Sejak"], "Down_Asli": pr.get("Down_Asli", ""), "Aging": pr["Aging"], "RCA": pr["RCA"],
                         "Tiket": pr["Tiket"], "Info": f"Terdampak oleh {parent}"})
-    return pd.DataFrame(out, columns=cols)
+    res_df = pd.DataFrame(out, columns=cols)
+    res_df.attrs["calib"] = cal
+    return res_df
 
 # ---------------------------------------------------------------------------
 # Rekonsiliasi (murni, mudah diuji)
@@ -5590,7 +5808,7 @@ def sihd_td_suspicious(n_active_prev, n_pulled):
         return f"Portal hanya mengembalikan {n_pulled} site, sebelumnya {n_active_prev} site masih down."
     return ""
 
-def sihd_td_reconcile(df_exist, norm, now_str, allow_clear=True, reopen_hours=_SIHD_TD_RECLEAR_HOURS, sumber="ENOM"):
+def sihd_td_reconcile(df_exist, norm, now_str, allow_clear=True, reopen_hours=_SIHD_TD_RECLEAR_HOURS, sumber="ENOM", portal_at="", zona=""):
     """Bandingkan data tersimpan vs tarikan ➔ {new_rows, updates[(Episode_ID,{kolom:nilai})], cleared[], reopened[], kept[]}.
     Remark HD (Penyebab_HD/Kondisi_HD/HD_PIC) TIDAK pernah disentuh."""
     ex = df_exist if isinstance(df_exist, pd.DataFrame) else pd.DataFrame(columns=COLS_SIHD_TD)
@@ -5622,7 +5840,7 @@ def sihd_td_reconcile(df_exist, norm, now_str, allow_clear=True, reopen_hours=_S
             res["updates"].append((dd["Episode_ID"], {"Status": "DUP", "Cleared_At": now_str}))
             res["dups"].append(sid_d)
     pulled_ids = set()
-    mapping = (("Site_Name", "Site_Name"), ("NOP", "NOP"), ("Cluster", "Cluster"), ("Down_Sejak", "Down_Sejak"),
+    mapping = (("Site_Name", "Site_Name"), ("NOP", "NOP"), ("Cluster", "Cluster"), ("Down_Sejak", "Down_Sejak"), ("Down_Asli", "Down_Asli"),
                ("RCA", "RCA_Portal"), ("Tiket", "Tiket"), ("Info", "Info_Portal"))
     for _, p in (norm.iterrows() if isinstance(norm, pd.DataFrame) else []):
         sid = _clean_cell_str(p.get("Site_ID"))
@@ -5640,6 +5858,10 @@ def sihd_td_reconcile(df_exist, norm, now_str, allow_clear=True, reopen_hours=_S
         if cur is not None or reopen:
             base = cur if cur is not None else last_clear[sid]
             upd = {"Last_Seen": now_str, "Aging_Portal": _clean_cell_str(p.get("Aging"))}
+            if portal_at and portal_at != base.get("Data_Portal_At", ""):
+                upd["Data_Portal_At"] = portal_at
+            if zona and zona != base.get("Zona_Portal", ""):
+                upd["Zona_Portal"] = zona
             for src_c, dst_c in mapping:
                 v = _clean_cell_str(p.get(src_c))
                 if not v or v == base.get(dst_c, ""):
@@ -5653,8 +5875,10 @@ def sihd_td_reconcile(df_exist, norm, now_str, allow_clear=True, reopen_hours=_S
                     except Exception:
                         pass
                 upd[dst_c] = v
+                if dst_c == "Down_Sejak":
+                    upd["Tanggal_Down"] = v[:10]               # jam down dikoreksi ➔ tanggal ikut
             if reopen:
-                upd.update({"Status": "DOWN", "Cleared_At": ""})
+                upd.update({"Status": "DOWN", "Cleared_At": "", "Durasi_Menit": ""})
                 res["reopened"].append(sid)
                 active[sid] = base
             else:
@@ -5669,11 +5893,19 @@ def sihd_td_reconcile(df_exist, norm, now_str, allow_clear=True, reopen_hours=_S
                 "Cleared_At": "", "Aging_Portal": _clean_cell_str(p.get("Aging")), "RCA_Portal": _clean_cell_str(p.get("RCA")),
                 "Tiket": _clean_cell_str(p.get("Tiket")), "Info_Portal": _clean_cell_str(p.get("Info")),
                 "Penyebab_HD": "", "Kondisi_HD": "", "HD_PIC": "", "Remark_Updated_At": "", "Sumber": sumber,
+                "Down_Asli": _clean_cell_str(p.get("Down_Asli")), "Zona_Portal": zona, "Data_Portal_At": portal_at, "Durasi_Menit": "",
             })
     if allow_clear:
         for sid, a in active.items():
             if sid not in pulled_ids:
-                res["updates"].append((a["Episode_ID"], {"Status": "CLEAR", "Cleared_At": now_str}))
+                cu = {"Status": "CLEAR", "Cleared_At": now_str}
+                try:
+                    dm = int((now_dt - datetime.datetime.strptime(a["Down_Sejak"][:16], "%Y-%m-%d %H:%M")).total_seconds() // 60)
+                    if dm >= 0:
+                        cu["Durasi_Menit"] = str(dm)
+                except Exception:
+                    pass
+                res["updates"].append((a["Episode_ID"], cu))
                 res["cleared"].append(sid)
     return res
 
@@ -5684,32 +5916,45 @@ def _sihd_td_log(hd, sumber, hasil, n, baru, up, h, pesan):
     except Exception:
         pass
 
+def _sihd_td_log_fail(hd, hasil, n, h, pesan):
+    """Log kegagalan dengan batas: pesan yang sama dicatat maksimal 1× per 30 menit (agar log tidak membengkak saat portal lama down)."""
+    sh = _sihd_td_shared()
+    prev = sh.get("last_fail_log") or ("", 0.0)
+    if prev[0] == (hasil, str(pesan)[:60]) and (time.time() - prev[1]) < 1800:
+        return
+    sh["last_fail_log"] = ((hasil, str(pesan)[:60]), time.time())
+    _sihd_td_log(hd, "ENOM", hasil, n, 0, 0, h, pesan)
+
 def sihd_td_apply(norm, diag, hd="Helpdesk", sumber="ENOM", allow_clear=None, extra_hold=""):
     """Simpan hasil tarikan ke Google Sheets (rekonsiliasi aman). Return dict hasil untuk ditampilkan di UI."""
-    ss = st.session_state
+    ss = _sihd_ss()
     now = datetime.datetime.now()
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     res = {"ok": False, "level": "err", "message": "", "n": 0, "new": 0, "up": 0, "reopened": 0, "held": "", "same": False, "ts": now_str, "diag": diag, "sumber": sumber}
     df_exist = _sihd_tbl_load(SIHD_TD_CFG, force=True)                     # data segar agar tidak menimpa pekerjaan HD lain
     if not ss.get("sihd_td_load_ok"):
         res["message"] = "❌ Gagal membaca sheet SiHD_Site_Terdampak (koneksi/limit). Tidak ada yang diubah — coba tarik lagi."
-        _sihd_td_log(hd, sumber, "GAGAL_BACA_SHEET", len(norm) if isinstance(norm, pd.DataFrame) else 0, 0, 0, diag.get("hash", ""), res["message"])
+        _sihd_td_log_fail(hd, "GAGAL_BACA_SHEET", len(norm) if isinstance(norm, pd.DataFrame) else 0, diag.get("hash", ""), res["message"])
         return res
     n_prev = len({r["Site_ID"] for _, r in df_exist.iterrows() if _clean_cell_str(r.get("Status")).upper() == "DOWN"})
     n_pulled = len(norm) if isinstance(norm, pd.DataFrame) else 0
-    held = sihd_td_suspicious(n_prev, n_pulled) or extra_hold
+    held = (sihd_td_suspicious(n_prev, n_pulled) or extra_hold) if allow_clear is None else ""
     if allow_clear is None:
         allow_clear = not held
-    rc = sihd_td_reconcile(df_exist, norm, now_str, allow_clear=allow_clear, sumber=sumber)
+    cal = (getattr(norm, "attrs", None) or {}).get("calib") or {}
+    portal_at = _clean_cell_str(cal.get("data_time")) or _clean_cell_str(diag.get("portal_at"))
+    zona = (_SIHD_TZ_NAME.get(int(cal.get("offset_h", 0)), "") + ("" if cal.get("confident") else "?")) if cal else ""
+    rc = sihd_td_reconcile(df_exist, norm, now_str, allow_clear=allow_clear, sumber=sumber, portal_at=portal_at, zona=zona)
     ok_a = _sihd_tbl_append(SIHD_TD_CFG, rc["new_rows"])
     ok_u = _sihd_tbl_update(SIHD_TD_CFG, rc["updates"]) if ok_a else False
     if not (ok_a and ok_u):
         res["message"] = "❌ Data portal terbaca, tetapi GAGAL disimpan ke Google Sheets (koneksi/limit). Perubahan lama tetap utuh — klik Tarik lagi."
-        _sihd_td_log(hd, sumber, "GAGAL_SIMPAN", n_pulled, 0, 0, diag.get("hash", ""), res["message"])
+        _sihd_td_log_fail(hd, "GAGAL_SIMPAN", n_pulled, diag.get("hash", ""), res["message"])
         return res
     h = diag.get("hash", "")
     res.update({"ok": True, "level": "ok", "n": n_pulled, "new": len(rc["new_rows"]), "up": len(rc["cleared"]), "reopened": len(rc["reopened"]),
-                "held": held if (held and not allow_clear) else ""})
+                "held": held if (held and not allow_clear) else "", "calib": cal, "portal_at": portal_at,
+                "new_ids": [r["Site_ID"] for r in rc["new_rows"]], "up_ids": list(rc["cleared"])})
     prev_hash, prev_ts = ss.get("sihd_td_last_hash"), ss.get("sihd_td_last_hash_ts")
     res["same"] = False
     if h and h == prev_hash and prev_ts:
@@ -5719,7 +5964,9 @@ def sihd_td_apply(norm, diag, hd="Helpdesk", sumber="ENOM", allow_clear=None, ex
             res["same"] = False
     if not (h and h == prev_hash):
         ss["sihd_td_last_hash"], ss["sihd_td_last_hash_ts"] = h, now_str
-    ss["sihd_td_pending"] = {"norm": norm, "diag": diag, "sumber": sumber, "reason": res["held"], "n_prev": n_prev} if res["held"] else None
+    pend_obj = {"norm": norm, "diag": diag, "sumber": sumber, "reason": res["held"], "n_prev": n_prev} if res["held"] else None
+    ss["sihd_td_pending"] = pend_obj
+    _sihd_td_shared()["pending"] = pend_obj                  # terlihat oleh semua sesi HD (tarikan bisa dilakukan worker latar belakang)
     parts = [f"{n_pulled} site di portal", f"{res['new']} baru", f"{res['up']} kembali UP"]
     if res["reopened"]:
         parts.append(f"{res['reopened']} muncul lagi (remark dipertahankan)")
@@ -5727,18 +5974,25 @@ def sihd_td_apply(norm, diag, hd="Helpdesk", sumber="ENOM", allow_clear=None, ex
     if res["held"]:
         res["level"] = "warn"
         res["message"] = "⚠️ " + res["held"] + " Site yang hilang BELUM ditandai UP (menunggu konfirmasi). " + " · ".join(parts[:2])
-    _sihd_td_log(hd, sumber, "HOLD" if res["held"] else ("SAMA" if res["same"] else "OK"), n_pulled, res["new"], res["up"], h, res["message"][:180])
+    sh = _sihd_td_shared()
+    if (res["new"] or res["up"] or res["reopened"] or res["held"] or sumber == "Upload" or (time.time() - sh.get("last_log", 0.0)) > 3600):
+        _sihd_td_log(hd, sumber, "HOLD" if res["held"] else ("SAMA" if res["same"] else "OK"), n_pulled, res["new"], res["up"], h, res["message"][:180])
+        sh["last_log"] = time.time()
     return res
 
 @st.cache_resource
 def _sihd_td_shared():
-    """Status bersama SEMUA sesi HD (satu proses server): kunci tarik + waktu tarikan terakhir ➔ tidak ada tarikan ganda/bersamaan."""
+    """Status bersama SEMUA sesi HD + worker sinkron latar belakang (satu proses server): kunci tarik, jadwal, hasil terakhir, versi data."""
     import threading
-    return {"lock": threading.Lock(), "last_attempt": 0.0, "last_ok": 0.0, "last_fail": 0.0}
+    return {"lock": threading.Lock(), "start_lock": threading.Lock(), "last_attempt": 0.0, "last_ok": 0.0, "last_fail": 0.0,
+            "thread": None, "stop": threading.Event(), "hb": 0.0, "enabled": True, "interval": 300, "cfg": None, "site_master": {},
+            "last_res": None, "ver": 0, "chg": 0, "chg_msg": "", "chg_at": "", "fails": 0, "ssl_bad": False, "tz_last": None, "tz_mode": "auto",
+            "last_log": 0.0, "last_err": "", "started": 0.0, "n_pulls": 0, "cfg_loaded": 0.0, "lease_other": "",
+            "owner": f"{os.environ.get('HOSTNAME', 'host')}|{os.getpid()}|{int(time.time())}"}
 
 def sihd_td_pull_guarded(wait_s=0, min_gap=0, **kw):
     """sihd_td_pull dengan kunci bersama. wait_s=0: lewati bila ada HD lain sedang menarik; wait_s>0: tunggu giliran.
-    min_gap: lewati bila sudah ada tarikan (oleh HD mana pun) dalam N detik terakhir. Return None bila dilewati."""
+    min_gap: lewati bila sudah ada tarikan (oleh HD/worker mana pun) dalam N detik terakhir. Return None bila dilewati."""
     sh = _sihd_td_shared()
     got = sh["lock"].acquire(timeout=wait_s) if wait_s else sh["lock"].acquire(blocking=False)
     if not got:
@@ -5748,64 +6002,116 @@ def sihd_td_pull_guarded(wait_s=0, min_gap=0, **kw):
             return None
         sh["last_attempt"] = time.time()
         res = sihd_td_pull(**kw)
+        sh["last_res"] = res
+        sh["n_pulls"] = sh.get("n_pulls", 0) + 1
         if res["ok"]:
             sh["last_ok"] = time.time()
+            sh["last_ok_res"] = res
+            sh["fails"] = 0
+            sh["ver"] = sh.get("ver", 0) + 1
+            if res.get("new") or res.get("up") or res.get("reopened"):
+                sh["chg"] = sh.get("chg", 0) + 1
+                bits = []
+                if res.get("new"):
+                    bits.append(f"{res['new']} site baru down ({', '.join(res.get('new_ids', [])[:3])}{'…' if len(res.get('new_ids', [])) > 3 else ''})")
+                if res.get("up"):
+                    bits.append(f"{res['up']} kembali UP ({', '.join(res.get('up_ids', [])[:3])}{'…' if len(res.get('up_ids', [])) > 3 else ''})")
+                if res.get("reopened"):
+                    bits.append(f"{res['reopened']} muncul lagi")
+                sh["chg_msg"], sh["chg_at"] = " · ".join(bits), res["ts"][11:16]
         else:
             sh["last_fail"] = time.time()
+            sh["fails"] = sh.get("fails", 0) + 1
         return res
     finally:
         sh["lock"].release()
 
-def sihd_td_pull(cfg=None, attempts=2, hd="Helpdesk", site_master=None, timeout=(6, 25)):
-    """Tarik dari ENOM ➔ normalisasi ➔ simpan. Gagal tarik = tidak ada perubahan data. Hasil disimpan di session (sihd_td_last)."""
-    ss = st.session_state
+def _sihd_default_cfg():
+    return {"base": SIHD_ENOM_URL_DEFAULT, "endpoint": SIHD_ENOM_EP_DEFAULT, "user": SIHD_ENOM_USER_DEFAULT, "pass": SIHD_ENOM_PASS_DEFAULT,
+            "insecure": False, "ssl_fallback": True, "tz": "auto", "source": SIHD_SRC_DEFAULT, "vercel_url": SIHD_VC_URL_DEFAULT, "potential": False, "overlay": True, "backfill": True}
+
+def _sihd_td_pull_enom(cfg=None, attempts=2, hd="Helpdesk", site_master=None, timeout=(6, 25), fallback_note=""):
+    """Tarik daftar site dari ENOM data.json ➔ normalisasi (jam dikoreksi ke WIB) ➔ simpan. Gagal tarik = tidak ada perubahan data.
+    fallback_note: SiteDown (sumber utama) gagal ➔ ini hanya CADANGAN: site yang hilang tidak ditandai UP (daftar ENOM bisa berbeda dari SiteDown)."""
+    ss = _sihd_ss()
+    sh = _sihd_td_shared()
     cfg = cfg or sihd_td_get_cfg()
-    recs, diag = sihd_td_fetch(endpoint=cfg["endpoint"], base_url=cfg["base"], username=cfg["user"], password=cfg["pass"],
-                               attempts=attempts, allow_insecure=cfg["insecure"], timeout=timeout)
+    recs, diag = sihd_td_fetch(endpoint=cfg["endpoint"], base_url=cfg["base"], username=cfg["user"], password=cfg["pass"], attempts=attempts,
+                               allow_insecure=bool(cfg.get("insecure") or sh.get("ssl_bad")), ssl_fallback=bool(cfg.get("ssl_fallback", True)), timeout=timeout)
+    if diag.get("ssl_bypassed"):
+        sh["ssl_bad"] = True                                   # tarikan berikutnya langsung tanpa verifikasi (tidak mengulang handshake yang gagal)
     if recs is None:
+        if fallback_note:
+            diag["message"] = f"SiteDown: {fallback_note} · ENOM: {diag['message']}"
         res = {"ok": False, "level": "err", "message": "❌ " + diag["message"] + " — data tersimpan sebelumnya TIDAK diubah.", "n": 0, "new": 0, "up": 0,
                "reopened": 0, "held": "", "same": False, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "diag": diag, "sumber": "ENOM"}
-        _sihd_td_log(hd, "ENOM", "GAGAL_TARIK", 0, 0, 0, "", diag["message"])
+        _sihd_td_log_fail(hd, "GAGAL_TARIK", 0, "", diag["message"])
         ss["sihd_td_last"] = res
         return res
-    norm = sihd_td_normalize(recs, site_master)
+    d_mod, d_date = _sihd_hdr_dt_wib(diag.get("srv_modified")), _sihd_hdr_dt_wib(diag.get("srv_date"))
+    ref = d_mod or d_date
+    norm = sihd_td_normalize(recs, site_master, tz_mode=cfg.get("tz", "auto"), ref_now=ref, tz_last=sh.get("tz_last"),
+                             meta_updated=(diag.get("meta") or {}).get("updated", ""), ref_exact=ref is not None)
+    cal = (getattr(norm, "attrs", None) or {}).get("calib") or {}
+    diag["calib"] = cal
+    diag["ref_wib"] = ref.strftime("%Y-%m-%d %H:%M") if ref else ""
+    if cal.get("confident") and cfg.get("tz", "auto") == "auto":
+        sh["tz_last"] = cal["offset_h"]
     if len(recs) > 0 and norm.empty:
         diag["message"] = "Data terbaca tetapi tidak ada Site ID yang dikenali (format kolom berubah?)."
         res = {"ok": False, "level": "err", "message": "❌ " + diag["message"] + " — data tersimpan sebelumnya TIDAK diubah.", "n": 0, "new": 0, "up": 0,
                "reopened": 0, "held": "", "same": False, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "diag": diag, "sumber": "ENOM"}
-        _sihd_td_log(hd, "ENOM", "GAGAL_FORMAT", 0, 0, 0, diag.get("hash", ""), diag["message"])
+        _sihd_td_log_fail(hd, "GAGAL_FORMAT", 0, diag.get("hash", ""), diag["message"])
         ss["sihd_td_last"] = res
         return res
     pt = (diag.get("meta") or {}).get("total")
     hold_total = f"Portal melaporkan {pt} site, tetapi hanya {len(norm)} terbaca." if (pt is not None and len(norm) < pt) else ""
-    res = sihd_td_apply(norm, diag, hd=hd, sumber="ENOM", extra_hold=hold_total)
+    res = sihd_td_apply(norm, diag, hd=hd, sumber="ENOM", extra_hold=("" if fallback_note else hold_total), allow_clear=(False if fallback_note else None))
+    if res["ok"]:
+        _sihd_td_shared()["last_ids"], _sihd_td_shared()["last_src"] = None, "ENOM"
+    if res["ok"] and fallback_note:
+        res["level"] = "warn"
+        res["message"] += f" · ⚠️ SiteDown gagal ({fallback_note[:90]}) — memakai CADANGAN ENOM; site yang hilang TIDAK ditandai UP"
     if res["ok"]:
         if pt is not None and pt != len(norm):
             res["level"] = "warn" if res["level"] == "ok" else res["level"]
             res["message"] += f" · ⚠️ Portal melaporkan {pt} site ('{(diag.get('meta') or {}).get('total_key', '')}'), terbaca {len(norm)} — periksa Diagnosa."
+        if diag.get("ssl_bypassed"):
+            res["message"] += " · ⚠️ SSL portal tidak valid (ditarik tanpa verifikasi)"
     ss["sihd_td_last"] = res
     return res
 
 def sihd_td_confirm_clear():
     """Dipanggil tombol konfirmasi: data portal memang benar ➔ tandai site yang hilang sebagai UP (tanpa tarik ulang)."""
     ss = st.session_state
-    pend = ss.get("sihd_td_pending")
+    pend = ss.get("sihd_td_pending") or _sihd_td_shared().get("pending")
     if not pend:
         return
     hd = _clean_cell_str(ss.get("sihd_hd_name_aktif")) or "Helpdesk"
     res = sihd_td_apply(pend["norm"], pend["diag"], hd=hd, sumber=pend.get("sumber", "ENOM"), allow_clear=True)
     if res["ok"]:
         ss["sihd_td_pending"] = None
+        _sihd_td_shared()["pending"] = None
         ss["_sihd_full_rerun"] = True                      # angka ringkasan di atas ikut diperbarui
         res["message"] = "✅ Dikonfirmasi HD: " + res["message"][2:]
+        sh = _sihd_td_shared()
+        sh["ver"], sh["chg"] = sh.get("ver", 0) + 1, sh.get("chg", 0) + 1
     ss["sihd_td_last"] = res
 
 def sihd_td_get_cfg():
     ss = st.session_state
+    tz_lbl = ss.get("sihd_td_set_tz")
     return {"base": ss.get("sihd_td_set_base") or SIHD_ENOM_URL_DEFAULT, "endpoint": ss.get("sihd_td_set_ep") or SIHD_ENOM_EP_DEFAULT,
             "user": (ss.get("sihd_td_set_user") or "").strip() or SIHD_ENOM_USER_DEFAULT,
             "pass": ss.get("sihd_td_set_pass") or SIHD_ENOM_PASS_DEFAULT,
-            "insecure": bool(ss.get("sihd_td_set_insecure", False))}
+            "insecure": bool(ss.get("sihd_td_set_insecure", False)),
+            "ssl_fallback": bool(ss.get("sihd_td_set_sslfb", True)),
+            "tz": SIHD_TZ_CHOICES.get(tz_lbl, "auto") if tz_lbl else _sihd_td_shared().get("tz_mode", "auto"),
+            "source": SIHD_SRC_CHOICES.get(ss.get("sihd_td_set_src")) or _sihd_td_shared().get("src", SIHD_SRC_DEFAULT),
+            "vercel_url": (ss.get("sihd_td_set_vc") or "").strip() or _sihd_td_shared().get("vc_url") or SIHD_VC_URL_DEFAULT,
+            "potential": bool(ss.get("sihd_td_set_pot", _sihd_td_shared().get("pot", False))),
+            "overlay": bool(ss.get("sihd_td_set_ovl", _sihd_td_shared().get("ovl", True))),
+            "backfill": bool(ss.get("sihd_td_set_bf", _sihd_td_shared().get("bf", True)))}
 
 # ---------------------------------------------------------------------------
 # Simpan remark HD per site (tombol 💾 Simpan — edit tabel tidak memuat ulang halaman)
@@ -5824,7 +6130,7 @@ def sihd_td_save():
     try:
         who = _clean_cell_str(ss.get("sihd_hd_name_aktif")).strip() or "Helpdesk"
         now_s = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        updates, touched, expected = [], [], {}
+        updates, touched, expected, lainnya_kosong = [], [], {}, []
         for idx_s, chg in edited.items():
             try:
                 idx = int(idx_s)
@@ -5848,6 +6154,8 @@ def sihd_td_save():
                 cv["HD_PIC"], cv["Remark_Updated_At"] = who, now_s
                 updates.append((r["eid"], cv))
                 touched.append(r["sid"])
+                if str(cv.get("Penyebab_HD", r["penyebab"])).startswith("Lainnya") and not _clean_cell_str(cv.get("Kondisi_HD", r["kondisi"])):
+                    lainnya_kosong.append(r["sid"])
         if not updates:
             ss["sihd_td_flash"] = ("info", "Belum ada perubahan untuk disimpan.")
             return
@@ -5874,6 +6182,9 @@ def sihd_td_save():
             level = "warn"
             msgs.append(f"⚠️ {len(rs['missing'])} baris tidak ditemukan di sheet (terhapus?). Klik ☁️ Sync.")
             _sihd_tbl_load(SIHD_TD_CFG, force=True)
+        if lainnya_kosong:
+            level = "warn" if level == "ok" else level
+            msgs.append(f"⚠️ {', '.join(lainnya_kosong[:5])}: penyebab 'Lainnya' belum ada kondisinya — mohon isi kolom Kondisi agar datanya lengkap.")
         ss["sihd_td_flash"] = (level, "  \n".join(msgs))
     except Exception as e_sv:
         ss["sihd_td_flash"] = ("err", f"❌ Gagal menyimpan remark: {e_sv}")
@@ -5903,17 +6214,24 @@ def _sihd_td_pic_map(df_track, tanggal):
     return {k: ", ".join(v) for k, v in out.items()}
 
 def sihd_td_maybe_auto_pull(site_master, hd):
-    """Tarik otomatis saat halaman dibuka bila data sudah lama (semua HD berbagi 1 jadwal: maks 1× per 10 menit, jeda 3 menit setelah gagal)."""
+    """Cadangan di sisi sesi (worker latar belakang adalah jalur utama): tarik saat halaman dibuka bila belum ada tarikan sukses di proses ini,
+    atau worker tidak sehat / data basi. Semua HD & worker berbagi 1 jadwal + 1 kunci ➔ tidak ada tarikan ganda."""
     ss = st.session_state
     if not ss.get("sihd_td_auto", True):
         return None
     sh = _sihd_td_shared()
-    now_t = time.time()
-    failed_last = sh["last_fail"] > sh["last_ok"]
-    wait = _SIHD_TD_FAIL_BACKOFF if failed_last else _SIHD_TD_AUTO_EVERY
-    if now_t - sh["last_attempt"] < wait:                 # sudah ada tarikan (oleh HD mana pun) belum lama ini
+    if not sh.get("enabled", True):
         return None
-    with st.spinner("Menarik data site down dari ENOM…"):
+    now_t = time.time()
+    interval = max(60, int(sh.get("interval", _SIHD_TD_AUTO_EVERY)))
+    healthy = (sihd_worker_alive(sh) and sh.get("last_ok", 0.0) > 0 and (now_t - max(sh.get("last_ok", 0.0), sh.get("last_attempt", 0.0))) < 3 * interval)
+    if healthy:
+        return None
+    failed_last = sh["last_fail"] > sh["last_ok"]
+    wait = _SIHD_TD_FAIL_BACKOFF if failed_last else interval
+    if now_t - sh["last_attempt"] < wait:                 # sudah ada tarikan (oleh HD/worker mana pun) belum lama ini
+        return None
+    with st.spinner("Menarik data site down (SiteDown/ENOM)…"):
         return sihd_td_pull_guarded(wait_s=0, min_gap=wait, attempts=1, hd=hd, site_master=site_master, timeout=(4, 15))
 
 def _sihd_td_ago(ts_s):
@@ -5934,8 +6252,13 @@ def _sihd_form(key):
 @_ux_fragment
 def _sihd_td_tab(mbp_info_map, site_master_all):
     """Tab Site Terdampak sebagai fragment: ganti filter / cari / buka pengaturan hanya memuat ulang tab ini (bukan seluruh aplikasi)."""
-    if st.session_state.pop("_sihd_full_rerun", False):
+    ss_ = st.session_state
+    if ss_.pop("_sihd_full_rerun", False):
         st.rerun()                                          # aksi yang mengubah angka ringkasan di atas ➔ muat ulang halaman penuh
+    sh_ = _sihd_td_shared()
+    if ss_.get("sihd_td_seen_ver") is not None and ss_.get("sihd_td_seen_ver") != sh_.get("ver", 0):
+        _sihd_tbl_load(SIHD_TD_CFG, force=True)             # worker menyimpan tarikan baru ➔ ambil data terbaru dari Sheets (1×)
+    ss_["sihd_td_seen_ver"], ss_["sihd_td_seen_chg"] = sh_.get("ver", 0), sh_.get("chg", 0)
     df_track = sihd_fast_load_tracking(force=False)
     td_df = _sihd_tbl_load(SIHD_TD_CFG)
     render_sihd_terdampak(df_track, mbp_info_map, site_master_all, td_df, datetime.date.today().strftime("%Y-%m-%d"))
@@ -5949,40 +6272,42 @@ def render_sihd_terdampak(df_track, mbp_info_map, site_master_all, td_df, today_
 
     if not ss.get("sihd_td_load_ok", True):
         st.warning("⚠️ Data dari Google Sheets belum terbaca (koneksi/limit). Klik ☁️ Sync. Tarikan baru tidak akan disimpan sebelum sheet terbaca.")
-    # ---- tombol tarik + status ----
-    b1, b2 = st.columns([1.3, 3.2])
-    if b1.button("🔄 Tarik dari ENOM", type="primary", key="btn_sihd_td_pull", use_container_width=True):
-        with st.spinner("Menarik data site down dari ENOM…"):
+    # ---- tombol tarik + hasil terakhir (status sinkron global ada di strip atas halaman) ----
+    sh = _sihd_td_shared()
+    cands = [x for x in (ss.get("sihd_td_last"), sh.get("last_res")) if x]
+    last = max(cands, key=lambda x: x.get("ts", "")) if cands else None
+    b1, b2, b3 = st.columns([1.3, 1.1, 2.9])
+    if b1.button("🔄 Tarik sekarang", type="primary", key="btn_sihd_td_pull", use_container_width=True):
+        with st.spinner("Menarik data site down (SiteDown/ENOM)…"):
             res_pull = sihd_td_pull_guarded(wait_s=45, attempts=3, hd=hd, site_master=site_master_all)
         if res_pull is None:
-            ss["sihd_td_flash"] = ("warn", "HD lain sedang menarik data dari ENOM — tunggu sebentar lalu klik 🔄 Sync.")
+            ss["sihd_td_flash"] = ("warn", "HD lain / sinkron otomatis sedang menarik data — tunggu sebentar lalu klik 🔄 Sync.")
         else:
             st.rerun()                                      # muat ulang penuh agar angka ringkasan di atas ikut diperbarui
-    last = ss.get("sihd_td_last")
-    last_seen_all = ""
-    if td_df is not None and not td_df.empty:
-        ls = td_df["Last_Seen"].astype(str)
-        last_seen_all = ls[ls != ""].max() if (ls != "").any() else ""
-    with b2:
+    if b2.button("🧪 Tes koneksi", key="btn_sihd_td_test", use_container_width=True, help="Cek koneksi & format data portal TANPA menyimpan apa pun"):
+        with st.spinner("Menguji koneksi ke portal…"):
+            sihd_td_test_connection(site_master_all)
+    with b3:
         if last:
             ico = {"ok": "🟢", "warn": "🟠", "err": "🔴"}.get(last["level"], "⚪")
-            st.markdown(f"{ico} **Tarikan {last['ts'][11:16]} WIB** ({_sihd_td_ago(last['ts'])}) — {last['message']}")
+            st.markdown(f"{ico} **{last.get('sumber', 'ENOM')} · {last['ts'][11:16]} WIB** ({_sihd_td_ago(last['ts'])}) — {last['message']}")
         else:
-            st.caption("Belum ada tarikan pada sesi ini." + (f" Data tersimpan terakhir: {last_seen_all[11:16]} WIB ({_sihd_td_ago(last_seen_all)})." if last_seen_all else ""))
-        if last_seen_all and (not last or not last["ok"]):
-            st.caption(f"💾 Data di Google Sheets dari tarikan terakhir (siapa pun): {last_seen_all[:16]} WIB ({_sihd_td_ago(last_seen_all)}).")
-    try:
-        age_m = (datetime.datetime.now() - datetime.datetime.strptime(last_seen_all[:19], "%Y-%m-%d %H:%M:%S")).total_seconds() / 60.0 if last_seen_all else None
-    except Exception:
-        age_m = None
-    if age_m is not None and age_m > 20 and (not last or last.get("ok")):
-        st.warning(f"⏱️ Data portal terakhir ditarik {_sihd_td_ago(last_seen_all)} — klik **🔄 Tarik dari ENOM** untuk memperbarui.")
+            st.caption("Belum ada tarikan. Sinkron otomatis berjalan di latar belakang; tombol ini untuk menarik sekarang juga.")
+    tst = ss.get("sihd_td_test")
+    if tst:
+        dgt = tst["diag"]
+        if tst["ok"]:
+            st.success(f"🧪 Tes {tst['ts'][11:19]} WIB — terhubung ({dgt.get('strategy') or 'OK'} · {dgt.get('fmt')}) · {tst.get('n_rec', 0)} record ➔ {tst.get('n_site', 0)} site · "
+                       f"jam portal: {(tst.get('calib') or {}).get('label', '-')}" + (" · ⚠️ SSL tidak valid (tanpa verifikasi)" if dgt.get("ssl_bypassed") else "") + (f" · {dgt['overlay']}" if dgt.get("overlay") else ""))
+            if isinstance(tst.get("sample"), pd.DataFrame) and not tst["sample"].empty:
+                st.dataframe(tst["sample"].rename(columns={"Down_Asli": "Jam mentah portal", "Lama_Down": "Lama down (SiteDown)", "Down_Sejak": "Down sejak (WIB)"}), hide_index=True, use_container_width=True)
+        else:
+            st.error(f"🧪 Tes {tst['ts'][11:19]} WIB — GAGAL: {dgt.get('message')}" + (f" · {dgt.get('hint')}" if dgt.get("hint") else ""))
+            if dgt.get("tried"):
+                st.code("\n".join(dgt["tried"]), language="text")
     if last and last.get("same") and last.get("ok"):
         st.info("ℹ️ Isi data portal sama persis dengan tarikan sebelumnya. Bila Anda tahu ada perubahan di portal, kemungkinan portal belum memperbarui datanya — tarik lagi beberapa menit kemudian.")
-    upd = ((last or {}).get("diag") or {}).get("meta", {}).get("updated", "")
-    if upd:
-        st.caption(f"🕒 Waktu data menurut portal: {upd} (dibaca apa adanya)")
-    pend = ss.get("sihd_td_pending")
+    pend = ss.get("sihd_td_pending") or sh.get("pending")
     if pend:
         st.warning(f"⚠️ {pend['reason']} Bila memang benar semua site tersebut sudah UP, konfirmasi; bila ragu, tarik ulang.")
         st.button("✅ Benar — tandai site yang hilang sebagai UP", key="btn_sihd_td_confirm", on_click=sihd_td_confirm_clear)
@@ -6008,19 +6333,28 @@ def render_sihd_terdampak(df_track, mbp_info_map, site_master_all, td_df, today_
         (n_up_today, "Sudah UP hari ini", "#06b6d4", ""),
     ]), unsafe_allow_html=True)
 
+    shown = []
+    try:
+        _sihd_val_panel(td_df, act, datetime.datetime.now())
+    except Exception as e_val:
+        st.caption(f"🛡️ Validitas data tidak dapat dihitung: {type(e_val).__name__}")
     if n_act == 0:
-        st.info("✅ Tidak ada site terdampak tersimpan." + (" Klik **Tarik dari ENOM** untuk mengambil data terbaru." if not last else ""))
+        st.info("✅ Tidak ada site terdampak tersimpan." + (" Klik **Tarik sekarang** untuk mengambil data terbaru." if not last else ""))
     else:
         f1, f2, f3 = st.columns([1.2, 1.6, 1.6])
         nop_opts = ["Semua NOP"] + sorted(per_nop.keys(), key=lambda x: (SIHD_5_NOPS.index(x) if x in SIHD_5_NOPS else 9, x))
         nop_pick = f1.selectbox("📍 NOP", nop_opts, key="sihd_td_nop")
-        flt = f2.radio("Tampilkan", ["Semua", "Belum di-remark", "Sudah di-remark"], horizontal=True, key="sihd_td_flt", label_visibility="collapsed")
+        flt = f2.radio("Tampilkan", ["Semua", "⚠️ Perlu tindakan", "Belum di-remark", "Sudah di-remark"], horizontal=True, key="sihd_td_flt", label_visibility="collapsed")
+        _q = sihd_hd_queue(act, datetime.datetime.now())
+        _need = {x["sid"] for x in _q["belum"] + _q["basi"]}
         q = f3.text_input("🔎 Cari site", key="sihd_td_q", placeholder="Site ID / nama", label_visibility="collapsed")
         ql = (q or "").strip().lower()
         shown = []
         for _, r in act.iterrows():
             has_rm = bool(_clean_cell_str(r["Penyebab_HD"]) or _clean_cell_str(r["Kondisi_HD"]))
             if nop_pick != "Semua NOP" and r["NOP"] != nop_pick:
+                continue
+            if flt == "⚠️ Perlu tindakan" and r["Site_ID"] not in _need:
                 continue
             if flt == "Belum di-remark" and has_rm:
                 continue
@@ -6046,7 +6380,9 @@ def render_sihd_terdampak(df_track, mbp_info_map, site_master_all, td_df, today_
                 info = " · ".join(x for x in (("RCA: " + r["RCA_Portal"]) if r["RCA_Portal"] else "", r["Tiket"], r["Info_Portal"]) if x) or "-"
                 upd_s = (f"{r['Remark_Updated_At'][11:16]} WIB {r['HD_PIC']}".strip() if r["Remark_Updated_At"] else "")
                 rows_meta.append({"eid": r["Episode_ID"], "sid": r["Site_ID"], "penyebab": r["Penyebab_HD"], "kondisi": r["Kondisi_HD"]})
+                _sug, _why = ("", "") if r["Penyebab_HD"] else sihd_td_suggest(r["RCA_Portal"], r["Info_Portal"])
                 rows_df.append({"Site ID": r["Site_ID"], "Nama Site": r["Site_Name"][:30], "NOP": SIHD_NOP_SHORT.get(r["NOP"], r["NOP"]), "Umur down": umur,
+                                "Saran": (f"{_sug} ({_why})" if _sug else ""),
                                 "Penyebab": r["Penyebab_HD"] or _SIHD_CLEAR, "Kondisi": r["Kondisi_HD"],
                                 "PIC on site": pic_map.get(r["Site_ID"], ""), "Info portal": info[:120], "Update": upd_s})
             ss["sihd_td_ctx"] = {"rows": rows_meta}
@@ -6055,12 +6391,13 @@ def render_sihd_terdampak(df_track, mbp_info_map, site_master_all, td_df, today_
                     pd.DataFrame(rows_df), hide_index=True, use_container_width=True, num_rows="fixed",
                     height=int(min(max((len(rows_df) + 1) * 36 + 12, 120), 560)),
                     key="sihd_td_ed",
-                    disabled=["Site ID", "Nama Site", "NOP", "Umur down", "Info portal", "PIC on site", "Update"],
+                    disabled=["Site ID", "Nama Site", "NOP", "Umur down", "Saran", "Info portal", "PIC on site", "Update"],
                     column_config={
                         "Site ID": st.column_config.TextColumn("Site ID", width="small"),
                         "Nama Site": st.column_config.TextColumn("Nama Site", width="medium"),
                         "NOP": st.column_config.TextColumn("NOP", width=55),
                         "Umur down": st.column_config.TextColumn("Down sejak", width="medium", help="Lama down · jam mulai (menurut portal)"),
+                        "Saran": st.column_config.TextColumn("Saran penyebab", width="medium", help="Dibaca otomatis dari alarm/RCA portal — hanya saran, HD yang memutuskan."),
                         "Penyebab": st.column_config.SelectboxColumn("Down karena ✎", options=cause_opts, width="medium", help="Pilih penyebab site down"),
                         "Kondisi": st.column_config.TextColumn("Kondisi / remark ✎", width="large", max_chars=400, help="Kondisi di lapangan, perkiraan selesai, dll."),
                         "PIC on site": st.column_config.TextColumn("PIC on site", width="small", help="Otomatis dari tab Dispatch hari ini"),
@@ -6072,53 +6409,2016 @@ def render_sihd_terdampak(df_track, mbp_info_map, site_master_all, td_df, today_
                 fb1.form_submit_button("💾 Simpan remark", type="primary", use_container_width=True, on_click=sihd_td_save)
                 ls_ = ss.get("sihd_td_last_save")
                 fb2.caption("⚠️ Isian **belum tersimpan** sebelum menekan **💾 Simpan remark** — tekan dulu sebelum ganti HD jaga / shift, ganti filter, tarik ulang, atau pindah menu."
-                            + (f"  \n✅ Terakhir tersimpan: {ls_}" if ls_ else "  \nTidak tertimpa tarikan ENOM berikutnya."))
+                            + (f"  \n✅ Terakhir tersimpan: {ls_}" if ls_ else "  \nTidak tertimpa tarikan berikutnya."))
+
+    if n_act:
+        try:
+            _sihd_bulk_ui(shown, pic_map)
+            _sihd_wa_ui(act, pic_map, ss.get("sihd_td_nop"), hd)
+        except Exception as e_ui:
+            st.caption(f"Alat bantu HD tidak dapat ditampilkan: {type(e_ui).__name__}")
 
     # ---- alat bantu ----
-    with st.expander("⚙️ Pengaturan sumber (URL, user, password)", expanded=False):
-        s1, s2 = st.columns(2)
-        s1.text_input("Alamat portal", value=SIHD_ENOM_URL_DEFAULT, key="sihd_td_set_base")
-        s2.text_input("Endpoint data", value=SIHD_ENOM_EP_DEFAULT, key="sihd_td_set_ep")
-        s3, s4 = st.columns(2)
-        s3.text_input("User", value="", key="sihd_td_set_user", placeholder="kosongkan = pakai user tersimpan")
-        s4.text_input("Password", value="", type="password", key="sihd_td_set_pass", placeholder="kosongkan = pakai password tersimpan")
-        st.checkbox("Izinkan sertifikat SSL bermasalah (tidak disarankan)", value=False, key="sihd_td_set_insecure")
-        st.checkbox("Tarik otomatis saat halaman dibuka (maks 1× per 10 menit)", value=True, key="sihd_td_auto")
-        st.caption("Tips keamanan: simpan `ENOM_USER` & `ENOM_PASS` di `st.secrets` agar tidak tertulis di kode.")
+    with st.expander("⚙️ Pengaturan sinkron & sumber (jeda, zona waktu, URL, user, password)", expanded=False):
+        _sihd_settings_ui()
     if last:
         with st.expander("🔍 Diagnosa tarikan terakhir", expanded=(not last["ok"])):
             dg = last.get("diag") or {}
-            st.write({"Sumber": last.get("sumber"), "Waktu": last.get("ts"), "Hasil": last.get("message"), "HTTP": dg.get("status"),
-                      "Format": dg.get("fmt"), "Durasi (dtk)": dg.get("elapsed"), "Hash isi": dg.get("hash"), "Saran": dg.get("hint")})
+            cl = last.get("calib") or dg.get("calib") or {}
+            st.write({"Sumber": last.get("sumber"), "Waktu": last.get("ts"), "Hasil": last.get("message"), "HTTP": dg.get("status"), "Strategi": dg.get("strategy"),
+                      "Format": dg.get("fmt"), "Durasi (dtk)": dg.get("elapsed"), "Hash isi": dg.get("hash"), "Saran": dg.get("hint"),
+                      "SSL tanpa verifikasi": dg.get("ssl_bypassed"), "Header Date (WIB)": (_sihd_hdr_dt_wib(dg.get("srv_date")) or ""),
+                      "Header Last-Modified (WIB)": (_sihd_hdr_dt_wib(dg.get("srv_modified")) or ""), "Waktu data portal (WIB)": last.get("portal_at"),
+                      "Zona jam portal": cl.get("label"), "Dasar zona": cl.get("method"), "Sampel kalibrasi": cl.get("n"), "Sebaran (mnt)": cl.get("spread_min"),
+                      "Satuan Aging": cl.get("unit"), "Alamat sumber": dg.get("source_url"), "Info MBP (ENOM)": dg.get("overlay")})
             if dg.get("tried"):
                 st.code("\n".join(dg["tried"]), language="text")
             if dg.get("preview"):
                 st.code(dg["preview"], language="text")
-    with st.expander("📂 Portal gagal? Upload file data.json / .xls manual", expanded=False):
-        up = st.file_uploader("Upload `data.json` / `.xls` / `.csv`", type=["json", "xls", "xlsx", "csv", "xml"], key="sihd_td_up", label_visibility="collapsed")
-        if st.button("⚡ Proses file", key="btn_sihd_td_up", disabled=up is None):
-            try:
-                fn = up.name.lower()
-                if fn.endswith(".json"):
-                    jd = json.loads(up.getvalue().decode("utf-8-sig", errors="ignore"))
-                    recs, _ = _sihd_find_best_records_in_json(jd)
-                elif fn.endswith(".csv"):
-                    recs = pd.read_csv(up).to_dict(orient="records")
-                else:
-                    recs = parse_excel_smart_header(up, sheet_name=0, target_keywords=("site id", "site_id", "siteid", "site")).to_dict(orient="records")
-                norm = sihd_td_normalize(recs, site_master_all)
-                if norm.empty:
-                    st.warning("Tidak ada data site down terbaca dari file ini.")
-                else:
-                    res = sihd_td_apply(norm, {"hash": "", "meta": {}, "tried": [f"upload {up.name}"], "message": "upload manual"}, hd=hd, sumber="Upload")
-                    ss["sihd_td_last"] = res
-                    st.rerun()
-            except Exception as e_up:
-                st.error(f"Gagal membaca file: {e_up}")
+    with st.expander("📂 Upload Excel / data.json dari portal ➔ simpan ke Sheets", expanded=False):
+        _sihd_td_upload_ui(site_master_all, hd, "td")
     if td_df is not None and not td_df.empty:
         st.download_button("⬇️ Unduh seluruh data terdampak (CSV)", data=td_df.to_csv(index=False).encode("utf-8-sig"), file_name="SiHD_Site_Terdampak.csv",
                            mime="text/csv", key="dl_sihd_td", use_container_width=True)
-    st.caption("🗂️ Semua data tersimpan di Google Sheets: `SiHD_Site_Terdampak` (status & remark per site) dan `SiHD_Pull_Log` (riwayat tarikan).")
+    st.caption("🗂️ Semua data tersimpan di Google Sheets: `SiHD_Site_Terdampak` (status & remark per site), `SiHD_Pull_Log` (riwayat tarikan), `SiHD_Config` (pengaturan sinkron). "
+               "Laporan Excel lengkap + analisa ada di tab **📈 Riwayat & Analisa**.")
+# =========================================================================
+# 🌐 SUMBER UTAMA SITE DOWN: SiteDown Kalimantan (Vercel /api/noc-data) — cara yang sama dengan aplikasi "siplaning" yang terbukti stabil.
+#    • Daftar site down + durasi + RCA/alarm datang dari /api/noc-data (tanpa login). Jam down = lastUpdated (WIB) − durasi ➔ TIDAK ada tebakan zona waktu.
+#    • ENOM data.json (Basic Auth) dipakai untuk info unit MBP (backup / on the way) per site, dan sebagai CADANGAN daftar site bila SiteDown gagal.
+# =========================================================================
+SIHD_VC_URL_DEFAULT = "https://sitedown-kalimantan.vercel.app/api/noc-data"
+SIHD_SRC_CHOICES = {"Otomatis: SiteDown (utama) ➔ ENOM (cadangan) — disarankan": "auto", "SiteDown (Vercel) saja": "vercel", "ENOM data.json saja": "enom"}
+SIHD_SRC_DEFAULT = "auto"
+_SIHD_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+_SIHD_MON = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "MEI": 5, "JUN": 6, "JUL": 7, "AUG": 8, "AGU": 8, "AGT": 8, "SEP": 9, "OCT": 10, "OKT": 10,
+             "NOV": 11, "NOP": 11, "DEC": 12, "DES": 12}
+
+def _sihd_vc_parse_dt(v):
+    """lastUpdated '13-DEC-2026, 10:24:49' (jam WIB) ➔ datetime naive WIB. Juga: 'YYYY-MM-DD HH:MM[:SS]' (WIB) dan epoch (UTC ➔ WIB). None bila tak terbaca."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        try:
+            x = float(v)
+            x = x / 1000.0 if x > 1e11 else x
+            return datetime.datetime.utcfromtimestamp(x) + datetime.timedelta(hours=7)
+        except Exception:
+            return None
+    s = str(v).strip()
+    m = re.search(r"(\d{1,2})[-/ ]([A-Za-z]{3})[A-Za-z]*[-/ ](\d{4})[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if m and m.group(2).upper() in _SIHD_MON:
+        try:
+            return datetime.datetime(int(m.group(3)), _SIHD_MON[m.group(2).upper()], int(m.group(1)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+        except Exception:
+            return None
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    if m:
+        try:
+            return datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+        except Exception:
+            return None
+    if re.fullmatch(r"\d{10,13}", s):
+        return _sihd_vc_parse_dt(int(s))
+    return None
+
+def _sihd_vc_dur_min(txt):
+    """durasi '2d 4h 51m' / '4h 51m' / '51m' / '2 hari 4 jam 5 menit' / '04:51' ➔ menit (float). None bila tak terbaca."""
+    if txt is None or isinstance(txt, bool):
+        return None
+    if isinstance(txt, (int, float)):
+        return float(txt) if txt >= 0 else None
+    s = str(txt).strip().lower()
+    parts = re.findall(r"(\d+)\s*(hari|jam|menit|mnt|d|h|j|m)\b", s)
+    if parts:
+        mult = {"hari": 1440, "d": 1440, "jam": 60, "h": 60, "j": 60, "menit": 1, "mnt": 1, "m": 1}
+        return float(sum(int(n) * mult[u] for n, u in parts))
+    m = re.fullmatch(r"(\d+):(\d{2})(?::(\d{2}))?", s)
+    if m:
+        return float(int(m.group(1)) * 60 + int(m.group(2)))
+    return None
+
+def sihd_vc_fetch(url=None, attempts=2, timeout=(6, 25), _sleep=None):
+    """Tarik /api/noc-data (tanpa login). Return (payload dict | None, diag). Gagal ➔ None + pesan yang jelas (data tersimpan tidak disentuh)."""
+    sleep = _sleep or time.sleep
+    url = str(url or "").strip() or SIHD_VC_URL_DEFAULT
+    diag = {"ok": False, "message": "", "hint": "", "tried": [], "status": None, "source_url": url, "fmt": "JSON noc-data", "elapsed": 0.0,
+            "meta": {"updated": "", "total": None}, "hash": "", "empty": False, "preview": "", "ssl_bypassed": False,
+            "srv_date": "", "srv_modified": "", "strategy": "SiteDown (Vercel) tanpa login", "source": "SiteDown"}
+    t0 = time.time()
+    last_err = ""
+    for attempt in range(1, max(1, int(attempts)) + 1):
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": _SIHD_UA, "Accept": "application/json", "Cache-Control": "no-cache", "Pragma": "no-cache"})
+        u = url + ("&" if "?" in url else "?") + "_=" + str(int(time.time()))
+        try:
+            r = sess.request("GET", u, timeout=timeout, allow_redirects=True)
+        except requests.exceptions.Timeout:
+            last_err = "SiteDown tidak merespons (timeout)"
+            diag["tried"].append(f"#{attempt} GET {url} ➔ timeout")
+        except requests.exceptions.ConnectionError as e_c:
+            last_err = "Tidak bisa terhubung ke SiteDown (koneksi/DNS)"
+            diag["tried"].append(f"#{attempt} GET {url} ➔ koneksi gagal: {str(e_c)[:90]}")
+        except Exception as e_x:
+            last_err = f"Kesalahan saat menarik SiteDown: {type(e_x).__name__}"
+            diag["tried"].append(f"#{attempt} GET {url} ➔ {type(e_x).__name__}: {str(e_x)[:90]}")
+        else:
+            diag["status"] = getattr(r, "status_code", None)
+            try:
+                hd_ = getattr(r, "headers", None) or {}
+                diag["srv_date"] = str(hd_.get("Date") or hd_.get("date") or "")
+            except Exception:
+                pass
+            txt = (getattr(r, "text", "") or "").lstrip("\ufeff").strip()
+            diag["tried"].append(f"#{attempt} GET {url} [{diag['status']}] ({len(txt)} B)")
+            if diag["status"] == 200:
+                try:
+                    jd = json.loads(txt)
+                except Exception as e_j:
+                    jd = None
+                    last_err = "Isi SiteDown bukan JSON yang sah"
+                    diag["preview"] = f"JSON tidak valid: {e_j} | {txt[:200]}"
+                if isinstance(jd, dict) and isinstance(jd.get("sites"), list):
+                    _stt = lambda x: str(x.get("status", "")).strip().lower() if isinstance(x, dict) else ""
+                    st_known = sum(1 for s_ in jd["sites"][:300] if _stt(s_) in ("down", "up") or _stt(s_).startswith(("potential", "down")))
+                    if jd["sites"] and st_known == 0:
+                        last_err = "Format SiteDown berubah: kolom 'status' tidak dikenali"
+                        diag["preview"] = f"Contoh: {json.dumps(jd['sites'][:1], ensure_ascii=False, default=str)[:260]}"
+                    else:
+                        diag.update({"ok": True, "elapsed": round(time.time() - t0, 2), "message": "OK", "strategy": "SiteDown (Vercel) tanpa login"})
+                        diag["meta"] = {"updated": _clean_cell_str(jd.get("lastUpdated")), "total": None}
+                        return jd, diag
+                elif jd is not None:
+                    last_err = "Format SiteDown tidak dikenali: key 'sites' tidak ditemukan"
+                    diag["preview"] = (f"JSON Keys: {list(jd.keys())[:15]}" if isinstance(jd, dict) else f"JSON List len={len(jd)}") + f" | {txt[:200]}"
+            elif diag["status"] in (401, 403):
+                last_err = f"SiteDown menolak akses (HTTP {diag['status']})"
+                diag["hint"] = "Alamat API SiteDown mungkin berubah / diproteksi — periksa 'Alamat API SiteDown' di Pengaturan sumber."
+                break
+            elif diag["status"] == 404:
+                last_err = "Alamat API SiteDown tidak ditemukan (HTTP 404)"
+                diag["hint"] = "Periksa 'Alamat API SiteDown' di Pengaturan sumber (bawaan: .../api/noc-data)."
+                break
+            else:
+                last_err = f"SiteDown mengembalikan HTTP {diag['status']}"
+                diag["preview"] = f"HTTP {diag['status']} | {txt[:200]}"
+        if attempt < max(1, int(attempts)):
+            sleep(1.0)
+    diag["elapsed"] = round(time.time() - t0, 2)
+    diag["message"] = last_err or "SiteDown gagal ditarik"
+    return None, diag
+
+def _sihd_vc_nop(sm, dep="", kab="", kec=""):
+    """NOP site: master SiDATA dulu, lalu tebakan dari departemen/kabupaten/kecamatan SiteDown."""
+    return (sm or {}).get("NOP") or _sihd_nop_from_text(dep, kab, kec) or (sihd_norm_nop(dep) if dep else SIHD_NOP_UNMAPPED)
+
+def sihd_vc_normalize(payload, site_master=None, now=None, include_potential=False, srv_dt=None):
+    """payload /api/noc-data ➔ DataFrame 1 baris/site down (kolom sama dgn sihd_td_normalize). Down_Sejak = lastUpdated (WIB) − durasi."""
+    now = now or datetime.datetime.now()
+    cols = ["Site_ID", "Site_Name", "NOP", "Cluster", "Down_Sejak", "Down_Asli", "Aging", "RCA", "Tiket", "Info"]
+    lu = _sihd_vc_parse_dt((payload or {}).get("lastUpdated"))
+    data_t = lu or srv_dt or now
+    if data_t > now + datetime.timedelta(minutes=5):
+        data_t = now
+    out, seen = [], set()
+    n_pot = 0
+    for s in (payload or {}).get("sites") or []:
+        if not isinstance(s, dict):
+            continue
+        stt = str(s.get("status") or "").strip().lower()
+        is_pot = stt.startswith("potential")
+        if is_pot:
+            n_pot += 1
+        if not (stt == "down" or stt.startswith("down") or (include_potential and is_pot)):
+            continue
+        sid = _norm_site_id(s.get("site_id"))
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        g = lambda k: (lambda v: "" if v in ("-", "nan", "None") else v)(_clean_cell_str(s.get(k)))
+        sm = (site_master or {}).get(sid, {})
+        dep, kab, kec = g("departemen"), g("kabupaten"), g("kecamatan")
+        nop = _sihd_vc_nop(sm, dep, kab, kec)
+        dur = _sihd_vc_dur_min(s.get("durasi"))
+        dt = None
+        if dur is not None:
+            dt = (data_t - datetime.timedelta(minutes=dur)).replace(second=0, microsecond=0)
+            if dt > now:
+                dt = now.replace(second=0, microsecond=0)
+        alarm = g("alarm_name")
+        if not alarm and isinstance(s.get("alarm_list"), list):
+            nm_ = []
+            for it in s["alarm_list"]:
+                n_ = (it.get("alarm_name") if isinstance(it, dict) else str(it)) or ""
+                if n_ and n_ not in nm_:
+                    nm_.append(n_)
+            alarm = "; ".join(nm_[:3])
+        info = []
+        if alarm:
+            info.append("Alarm: " + alarm[:80])
+        if is_pot:
+            info.append("Potential Down")
+        if g("power_type"):
+            info.append("Power " + g("power_type")[:20])
+        if g("hub_status").lower().startswith("hub"):
+            info.append("Hub")
+        if g("b2b") and g("b2b").lower() not in ("no", "0", "false", "tidak", "non b2b"):
+            info.append("B2B " + g("b2b")[:20])
+        tkt = ""
+        for k_, v_ in s.items():
+            if re.search(r"ticket|tiket|incident|inc_?no", str(k_).lower()) and not isinstance(v_, (dict, list)) and _clean_cell_str(v_) not in ("", "-"):
+                tkt = _clean_cell_str(v_)[:40]
+                break
+        out.append({"Site_ID": sid, "Site_Name": g("site_name") or sm.get("Site_Name", "") or sid, "NOP": nop,
+                    "Cluster": kec or kab or sm.get("Sub_Cluster", ""),
+                    "Down_Sejak": dt.strftime("%Y-%m-%d %H:%M") if dt else "", "Down_Asli": "",
+                    "Aging": _sihd_td_fmt_age(dt, now) if dt else _clean_cell_str(s.get("durasi")),
+                    "RCA": g("rca"), "Tiket": tkt, "Info": " · ".join(info)[:240]})
+    df = pd.DataFrame(out, columns=cols)
+    df.attrs["calib"] = {"offset_h": 0, "confident": True, "method": "lastUpdated − durasi (sumber SiteDown, WIB)", "n": len(out), "spread_min": 0.0, "skew_min": None, "unit": "",
+                         "label": "WIB (sumber SiteDown, terverifikasi)" if lu else "WIB (jam data dari header server)", "data_time": data_t.strftime("%Y-%m-%d %H:%M")}
+    df.attrs["n_potential"] = n_pot
+    return df
+
+# ---------------------------------------------------------------------------
+# ENOM data.json ➔ info unit MBP per site (urutan sama dengan siplaning: whoami + Basic Auth, lalu login form bila perlu)
+# ---------------------------------------------------------------------------
+def sihd_enomjson_fetch(cfg, timeout=(4, 10)):
+    """Return (json | None, catatan). Tidak pernah raise — info MBP hanya pelengkap, tidak boleh menggagalkan tarikan utama."""
+    sh = _sihd_td_shared()
+    base = str(cfg.get("base") or SIHD_ENOM_URL_DEFAULT).strip().rstrip("/")
+    ep = str(cfg.get("endpoint") or "").strip() or base + "/data.json"
+    user, pw = cfg.get("user"), cfg.get("pass")
+    if not (user and pw):
+        return None, "ENOM: user/password belum diisi"
+    verify = not (cfg.get("insecure") or sh.get("ssl_bad"))
+    hdrs = {"User-Agent": _SIHD_UA, "Accept": "application/json, text/plain, */*", "Referer": base + "/"}
+
+    def _run(vfy):
+        sess = requests.Session()
+        sess.headers.update(hdrs)
+        sess.auth = (user, pw)
+        try:
+            sess.request("GET", base + "/whoami.json", timeout=timeout, verify=vfy)
+        except requests.exceptions.SSLError:
+            raise
+        except Exception:
+            pass
+        r = sess.request("GET", ep, timeout=timeout, verify=vfy)
+        if r.status_code in (401, 403) or "json" not in str((getattr(r, "headers", None) or {}).get("Content-Type", "")).lower():
+            for lg in (base + "/login", base + "/api/login", base + "/auth"):
+                try:
+                    sess.request("POST", lg, data={"username": user, "password": pw}, timeout=timeout, verify=vfy)
+                    r2 = sess.request("GET", ep, timeout=timeout, verify=vfy)
+                    if r2.status_code == 200 and "json" in str((getattr(r2, "headers", None) or {}).get("Content-Type", "")).lower():
+                        r = r2
+                        break
+                except requests.exceptions.SSLError:
+                    raise
+                except Exception:
+                    continue
+        if r.status_code != 200:
+            return None, f"ENOM: HTTP {r.status_code}"
+        return json.loads((getattr(r, "text", "") or "").lstrip("\ufeff")), ""
+
+    try:
+        try:
+            jd, note = _run(verify)
+        except requests.exceptions.SSLError:
+            if not cfg.get("ssl_fallback", True):
+                return None, "ENOM: sertifikat SSL tidak valid"
+            sh["ssl_bad"] = True
+            jd, note = _run(False)
+        return jd, note
+    except requests.exceptions.Timeout:
+        return None, "ENOM: timeout"
+    except Exception as e_e:
+        return None, f"ENOM: {type(e_e).__name__}: {str(e_e)[:80]}"
+
+def _sihd_find_record_lists(obj, path="", found=None):
+    found = {} if found is None else found
+    if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+        found[path or "root"] = obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            _sihd_find_record_lists(v, f"{path}.{k}" if path else str(k), found)
+    return found
+
+def sihd_enomjson_overlay(raw, wanted_ids):
+    """data.json ENOM ➔ ({Site_ID: ['MBP-131 · Backup Start', ...]}, jumlah unit MBP). Hanya site yang ada di wanted_ids (aman dari salah tangkap)."""
+    out, n_mbp = {}, 0
+    wanted = set(wanted_ids or [])
+    try:
+        for path, recs in _sihd_find_record_lists(raw).items():
+            sample = json.dumps(recs[:5], default=str).lower()
+            pl = path.lower()
+            if not ("mbp-" in sample or "id_mbp" in sample or "mbp_id" in sample or ("mbp" in pl and "site" not in pl)):
+                continue
+            for rec in recs:
+                if not isinstance(rec, dict):
+                    continue
+                if isinstance(rec.get("properties"), dict):
+                    rec = rec["properties"]
+                low = {str(k).lower().strip(): v for k, v in rec.items()}
+                first = lambda *ks: next((_clean_cell_str(low[k]) for k in ks if k in low and _clean_cell_str(low[k]) not in ("", "-")), "")
+                mid = first("id_mbp", "mbp_id", "kode_mbp", "mbp", "id") or ""
+                if not mid:
+                    continue
+                n_mbp += 1
+                status = first("status", "status_mbp", "kondisi", "state")
+                label = f"{mid} · {status}" if status else mid
+                ids = []
+                act = _norm_site_id(first("site_id", "siteid", "backup_site", "current_site", "site"))
+                if act:
+                    ids.append(act)
+                for k, v in low.items():
+                    if isinstance(v, list):
+                        for it in v[:60]:
+                            raw_id = (it.get("site_id") or it.get("siteid") or it.get("id")) if isinstance(it, dict) else it
+                            sid = _norm_site_id(raw_id)
+                            if sid and sid not in ids:
+                                ids.append(sid)
+                for sid in ids:
+                    if sid in wanted and label not in out.setdefault(sid, []):
+                        out[sid].append(label)
+    except Exception:
+        return {}, n_mbp
+    return out, n_mbp
+
+# ---------------------------------------------------------------------------
+# Orkestrasi tarikan: SiteDown (utama) ➔ ENOM (cadangan)
+# ---------------------------------------------------------------------------
+def _sihd_td_pull_vc(cfg, attempts, hd, site_master, timeout):
+    """Tarikan dari SiteDown. Return (res | None, diag). None = fetch/format gagal (belum ada yang disimpan)."""
+    ss = _sihd_ss()
+    payload, diag = sihd_vc_fetch(cfg.get("vercel_url"), attempts=attempts, timeout=timeout)
+    if payload is None:
+        return None, diag
+    norm = sihd_vc_normalize(payload, site_master, include_potential=bool(cfg.get("potential")), srv_dt=_sihd_hdr_dt_wib(diag.get("srv_date")))
+    cal = norm.attrs.get("calib") or {}
+    diag["calib"], diag["ref_wib"] = cal, cal.get("data_time", "")
+    diag["overlay"] = ""
+    if cfg.get("overlay", True) and cfg.get("user") and not norm.empty:
+        raw, note = sihd_enomjson_fetch(cfg)
+        if raw is None:
+            diag["overlay"] = note or "ENOM: tidak terbaca"
+        else:
+            ov, n_mbp = sihd_enomjson_overlay(raw, set(norm["Site_ID"]))
+            diag["overlay"] = f"ENOM terhubung · {n_mbp} unit MBP terbaca · {len(ov)} site down punya info MBP"
+            if ov:
+                norm["Info"] = [(" · ".join(x for x in (str(r["Info"]).strip(), "MBP: " + ", ".join(ov[r["Site_ID"]][:3])) if x))[:240] if r["Site_ID"] in ov else r["Info"]
+                                for _, r in norm.iterrows()]
+    diag["hash"] = _hl.md5((str(payload.get("lastUpdated")) + "|" + ",".join(sorted(norm["Site_ID"]))).encode("utf-8")).hexdigest()[:12]
+    res = sihd_td_apply(norm, diag, hd=hd, sumber="SiteDown")
+    sh = _sihd_td_shared()
+    trend = None
+    try:
+        trend = sihd_val_trend_parse(payload, site_master)
+        sh["vc_trend"] = trend
+    except Exception:
+        sh["vc_trend"] = None
+    if res["ok"]:
+        sh["last_ids"], sh["last_src"] = set(norm["Site_ID"]), "SiteDown"
+        bf = sihd_val_autobackfill(trend, cfg, hd=hd) if trend else None
+        if bf and bf.get("added"):
+            res["message"] += f" · 🧩 {bf['added']} kejadian terlewat dipulihkan dari riwayat"
+    if res["ok"]:
+        npot = int(norm.attrs.get("n_potential", 0))
+        if npot and not cfg.get("potential"):
+            res["message"] += f" · {npot} 'Potential Down' tidak dihitung"
+        if diag.get("overlay") and "terhubung" not in diag["overlay"]:
+            res["message"] += f" · info MBP: {diag['overlay']}"
+    ss["sihd_td_last"] = res
+    return res, diag
+
+def sihd_td_pull(cfg=None, attempts=2, hd="Helpdesk", site_master=None, timeout=(6, 25)):
+    """Tarik site down ➔ simpan ke Sheets. Utama: SiteDown (Vercel). Bila gagal & mode otomatis: cadangan ENOM data.json (tanpa menandai UP). Gagal total = data lama utuh."""
+    ss = _sihd_ss()
+    cfg = cfg or sihd_td_get_cfg()
+    src = cfg.get("source") or SIHD_SRC_DEFAULT
+    vc_fail = ""
+    if src in ("auto", "vercel"):
+        res, vdiag = _sihd_td_pull_vc(cfg, attempts, hd, site_master, timeout)
+        if res is not None:
+            return res
+        vc_fail = vdiag.get("message") or "gagal"
+        if src == "vercel":
+            res = {"ok": False, "level": "err", "message": "❌ " + vc_fail + " — data tersimpan sebelumnya TIDAK diubah.", "n": 0, "new": 0, "up": 0, "reopened": 0,
+                   "held": "", "same": False, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "diag": vdiag, "sumber": "SiteDown"}
+            _sihd_td_log_fail(hd, "GAGAL_TARIK", 0, "", vc_fail)
+            ss["sihd_td_last"] = res
+            return res
+    return _sihd_td_pull_enom(cfg, attempts, hd, site_master, timeout, fallback_note=vc_fail)
+# =========================================================================
+# 🛡️ VALIDITAS DATA + ALAT BANTU HD
+#   • Skor validitas TERUKUR (target ≥ 98%): cocok dengan sumber · kesegaran · jam down valid · data bersih · cocok dengan lapangan (HD) · tertangkap vs riwayat SiteDown.
+#   • Audit terhadap trend_history SiteDown: kejadian down yang terlewat (mis. app tertidur) ketahuan & bisa DIPULIHKAN otomatis (ditandai jelas, jam perkiraan).
+#   • Antrean kerja HD (belum di-remark / remark basi), saran penyebab dari alarm/RCA portal, isi cepat banyak site, ringkasan WhatsApp.
+# =========================================================================
+SIHD_VAL_TARGET = 98.0
+_SIHD_STALE_REMARK_H = 3          # remark HD lebih tua dari ini pada site yang masih down ➔ dianggap basi
+_SIHD_NEW_GRACE_MIN = 15          # site baru down: HD diberi waktu sebelum dihitung "belum di-remark"
+_SIHD_BF_EVERY_S = 1800           # audit/pemulihan otomatis paling sering tiap 30 menit
+_SIHD_WEIGHTS = {"sync": 30, "fresh": 20, "time": 10, "clean": 10, "field": 10, "capture": 20}
+
+def _sihd_val_dt(v):
+    s = _clean_cell_str(v)
+    if not s:
+        return None
+    for fmt, n in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16)):
+        try:
+            return datetime.datetime.strptime(s[:n], fmt)
+        except Exception:
+            continue
+    return None
+
+def _sihd_val_level(pct):
+    if pct is None:
+        return "na"
+    return "ok" if pct >= SIHD_VAL_TARGET else ("warn" if pct >= 90.0 else "err")
+
+# ---------------------------------------------------------------------------
+# Riwayat SiteDown (trend_history) ➔ snapshot & interval down per site
+# ---------------------------------------------------------------------------
+def sihd_val_trend_parse(payload, site_master=None, now=None, keep_hours=72):
+    """payload /api/noc-data ➔ {snaps[(ts_wib, frozenset(site_id))], meta{site_id:(nama, nop, cluster)}, step_min, at, last_ts}. Kosong bila tak ada trend_history."""
+    now = now or datetime.datetime.now()
+    snaps = {}
+    for sn in (payload or {}).get("trend_history") or []:
+        if not isinstance(sn, dict):
+            continue
+        t = _sihd_vc_parse_dt(sn.get("ts"))
+        if t is None:
+            continue
+        t = t.replace(second=0, microsecond=0)
+        ids = frozenset(x for x in (_norm_site_id(i) for i in (sn.get("down_sites") or []) if isinstance(i, (str, int))) if x)
+        snaps[t] = ids if t not in snaps else (snaps[t] | ids)
+    cut = now - datetime.timedelta(hours=keep_hours)
+    lst = sorted((t, ids) for t, ids in snaps.items() if t >= cut)
+    if len(lst) < 2:
+        return {"snaps": lst, "meta": {}, "step_min": 5.0, "at": time.time(), "last_ts": lst[-1][0] if lst else None}
+    import statistics as _stat
+    step = float(_stat.median([(b[0] - a[0]).total_seconds() / 60.0 for a, b in zip(lst, lst[1:])]))
+    used = set().union(*[ids for _, ids in lst])
+    meta = {}
+    for s in (payload or {}).get("sites") or []:
+        if not isinstance(s, dict):
+            continue
+        sid = _norm_site_id(s.get("site_id"))
+        if sid in used and sid not in meta:
+            g = lambda k: (lambda v: "" if v in ("-", "nan", "None") else v)(_clean_cell_str(s.get(k)))
+            meta[sid] = (g("site_name") or (site_master or {}).get(sid, {}).get("Site_Name", "") or sid,
+                         _sihd_vc_nop((site_master or {}).get(sid, {}), g("departemen"), g("kabupaten"), g("kecamatan")),
+                         g("kecamatan") or g("kabupaten"))
+    return {"snaps": lst, "meta": meta, "step_min": max(1.0, step), "at": time.time(), "last_ts": lst[-1][0]}
+
+def sihd_val_intervals(trend, since=None, min_minutes=10):
+    """Interval down per site dari snapshot. Celah data > 3× langkah memutus interval. Return list dict {sid,start,end,ongoing,mins}."""
+    snaps = (trend or {}).get("snaps") or []
+    if not snaps:
+        return []
+    step = datetime.timedelta(minutes=float(trend.get("step_min") or 5.0))
+    gap = max(step * 3, datetime.timedelta(minutes=20))
+    last_ts = snaps[-1][0]
+    open_runs, out, prev_t = {}, [], None
+    for t, ids in snaps:
+        if prev_t is not None and t - prev_t > gap:
+            for sid, (a, b) in list(open_runs.items()):
+                out.append({"sid": sid, "start": a, "end": b + step, "ongoing": False})
+                del open_runs[sid]
+        for sid in ids:
+            if sid in open_runs:
+                open_runs[sid][1] = t
+            else:
+                open_runs[sid] = [t, t]
+        for sid in [k for k in open_runs if k not in ids]:
+            a, b = open_runs.pop(sid)
+            out.append({"sid": sid, "start": a, "end": t, "ongoing": False})
+        prev_t = t
+    for sid, (a, b) in open_runs.items():
+        out.append({"sid": sid, "start": a, "end": None, "ongoing": True})
+    res = []
+    for iv in out:
+        end_eff = iv["end"] or last_ts
+        if since is not None and end_eff < since:
+            continue
+        mins = int((end_eff - iv["start"]).total_seconds() // 60)
+        if mins < min_minutes:
+            continue
+        iv["mins"] = mins
+        res.append(iv)
+    return res
+
+def sihd_val_audit(trend, td_df, now=None, hours=24, min_minutes=10):
+    """Bandingkan kejadian down di riwayat SiteDown vs episode di Sheets (sejak SiHD mulai mencatat). Return {ok, total, covered, missed[], capture_pct, since, step_min, n_snaps}."""
+    now = now or datetime.datetime.now()
+    out = {"ok": False, "total": 0, "covered": 0, "missed": [], "capture_pct": None, "since": None, "step_min": None, "n_snaps": 0, "reason": ""}
+    if not trend or not trend.get("snaps"):
+        out["reason"] = "SiteDown belum menyediakan riwayat (trend_history)"
+        return out
+    if td_df is None or td_df.empty:
+        out["reason"] = "Belum ada data tersimpan"
+        return out
+    firsts = [d for d in (_sihd_val_dt(x) for x in td_df["First_Seen"]) if d]
+    if not firsts:
+        out["reason"] = "Belum ada data tersimpan"
+        return out
+    since = max(now - datetime.timedelta(hours=hours), min(firsts))
+    tol = datetime.timedelta(minutes=float(trend.get("step_min") or 5.0) + 5)
+    spans = {}
+    for _, r in td_df.iterrows():
+        stt = _clean_cell_str(r.get("Status")).upper()
+        if stt == "DUP":
+            continue
+        a = _sihd_val_dt(r.get("Down_Sejak")) or _sihd_val_dt(r.get("First_Seen"))
+        fs = _sihd_val_dt(r.get("First_Seen"))
+        if a is None:
+            continue
+        if fs is not None and fs < a:
+            a = fs
+        b = _sihd_val_dt(r.get("Cleared_At")) if stt == "CLEAR" else None
+        spans.setdefault(_clean_cell_str(r.get("Site_ID")), []).append((a - tol, (b or now) + tol))
+    ivs = sihd_val_intervals(trend, since=since, min_minutes=min_minutes)
+    missed, covered = [], 0
+    for iv in ivs:
+        end_eff = iv["end"] or now
+        if any(a <= end_eff and iv["start"] <= b for a, b in spans.get(iv["sid"], [])):
+            covered += 1
+        else:
+            nm, nop, cl = (trend.get("meta") or {}).get(iv["sid"], ("", SIHD_NOP_UNMAPPED, ""))
+            missed.append(dict(iv, name=nm or iv["sid"], nop=nop, cluster=cl))
+    out.update({"ok": True, "min_minutes": min_minutes, "total": len(ivs), "covered": covered, "missed": missed, "since": since, "step_min": trend.get("step_min"), "n_snaps": len(trend["snaps"]),
+                "capture_pct": (100.0 * covered / len(ivs)) if ivs else 100.0})
+    return out
+
+def sihd_val_backfill_rows(missed, trend, now_str, max_rows=200):
+    """Interval terlewat yang SUDAH berakhir ➔ baris episode CLEAR (Sumber 'SiteDown-Riwayat', jam perkiraan ± 1 langkah riwayat)."""
+    step = int(round(float((trend or {}).get("step_min") or 5.0)))
+    rows = []
+    for m in [x for x in missed if not x.get("ongoing") and x.get("end")][:max_rows]:
+        a, b = m["start"], m["end"]
+        rows.append({"Episode_ID": f"TD-{a.strftime('%Y%m%d%H%M')}-{m['sid']}-{_pysecrets.token_hex(2)}", "Site_ID": m["sid"], "Site_Name": m.get("name") or m["sid"],
+                     "NOP": m.get("nop") or SIHD_NOP_UNMAPPED, "Cluster": m.get("cluster", ""), "Status": "CLEAR", "Tanggal_Down": a.strftime("%Y-%m-%d"),
+                     "Down_Sejak": a.strftime("%Y-%m-%d %H:%M"), "First_Seen": a.strftime("%Y-%m-%d %H:%M:%S"), "Last_Seen": b.strftime("%Y-%m-%d %H:%M:%S"),
+                     "Cleared_At": b.strftime("%Y-%m-%d %H:%M:%S"), "Aging_Portal": "", "RCA_Portal": "", "Tiket": "",
+                     "Info_Portal": f"Dipulihkan dari riwayat SiteDown (jam perkiraan ±{step} mnt; app tidak menarik saat itu)",
+                     "Penyebab_HD": "", "Kondisi_HD": "", "HD_PIC": "", "Remark_Updated_At": "", "Sumber": "SiteDown-Riwayat",
+                     "Down_Asli": "", "Zona_Portal": "WIB", "Data_Portal_At": "", "Durasi_Menit": str(int((b - a).total_seconds() // 60))})
+    _ = now_str
+    return rows
+
+def _sihd_val_min_minutes():
+    """Kejadian lebih pendek dari 2× jeda tarik (min. 10 mnt) wajar lolos dari tarikan berkala — tidak dihitung sebagai 'terlewat'."""
+    return max(10.0, 2.0 * int(_sihd_td_shared().get("interval", 300)) / 60.0)
+
+def sihd_val_backfill_run(trend, hd="Auto-Sync", max_rows=200):
+    """Audit + simpan episode terlewat (yang sudah berakhir) ke Sheets. Return {ok, added, missed, ongoing, msg}."""
+    ss = _sihd_ss()
+    sh = _sihd_td_shared()
+    if not trend or not trend.get("snaps"):
+        return {"ok": False, "added": 0, "missed": 0, "ongoing": 0, "msg": "Riwayat SiteDown tidak tersedia."}
+    df = _sihd_tbl_load(SIHD_TD_CFG, force=True)
+    if not ss.get("sihd_td_load_ok"):
+        return {"ok": False, "added": 0, "missed": 0, "ongoing": 0, "msg": "Sheet belum terbaca (koneksi/limit)."}
+    au = sihd_val_audit(trend, df, min_minutes=_sihd_val_min_minutes())
+    if not au["ok"]:
+        return {"ok": True, "added": 0, "missed": 0, "ongoing": 0, "msg": au["reason"]}
+    rows = sihd_val_backfill_rows(au["missed"], trend, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), max_rows=max_rows)
+    ongoing = sum(1 for m in au["missed"] if m.get("ongoing"))
+    if not rows:
+        return {"ok": True, "added": 0, "missed": len(au["missed"]), "ongoing": ongoing, "msg": "Tidak ada kejadian terlewat yang perlu dipulihkan."}
+    if not _sihd_tbl_append(SIHD_TD_CFG, rows):
+        return {"ok": False, "added": 0, "missed": len(au["missed"]), "ongoing": ongoing, "msg": "Gagal menyimpan ke Google Sheets (koneksi/limit)."}
+    msg = f"{len(rows)} kejadian down yang terlewat dipulihkan dari riwayat SiteDown ({', '.join(r['Site_ID'] for r in rows[:4])}{' …' if len(rows) > 4 else ''})"
+    _sihd_td_log(hd, "SiteDown-Riwayat", "PULIH", len(rows), len(rows), 0, "", msg[:180])
+    sh["ver"] = sh.get("ver", 0) + 1
+    sh["val_cache"] = None
+    return {"ok": True, "added": len(rows), "missed": len(au["missed"]), "ongoing": ongoing, "msg": msg}
+
+def sihd_val_autobackfill(trend, cfg, hd="Auto-Sync", force=False):
+    """Dipanggil setelah tarikan SiteDown sukses: paling sering tiap 30 menit (sekali segera setelah proses start ➔ menutup lubang saat app tertidur)."""
+    sh = _sihd_td_shared()
+    if not cfg.get("backfill", True) or not trend:
+        return None
+    if not force and (time.time() - sh.get("bf_last", 0.0)) < _SIHD_BF_EVERY_S:
+        return None
+    sh["bf_last"] = time.time()
+    try:
+        r = sihd_val_backfill_run(trend, hd=hd)
+    except Exception as e_bf:
+        r = {"ok": False, "added": 0, "missed": 0, "ongoing": 0, "msg": f"{type(e_bf).__name__}: {e_bf}"}
+    sh["bf_res"] = dict(r, ts=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    return r
+
+# ---------------------------------------------------------------------------
+# Skor validitas (murni, mudah diuji)
+# ---------------------------------------------------------------------------
+def sihd_val_check(td_df, now=None, last_ids=None, last_src="", last_ok_age_s=None, interval_s=300, portal_at="", audit=None, held=False):
+    """Return {score, level, items[{code,label,pct,weight,level,detail}], n_active}. Item tanpa data (n/a) tidak ikut menghitung skor."""
+    now = now or datetime.datetime.now()
+    act = sihd_td_active_df(td_df)
+    n = len(act)
+    items = []
+    def add(code, label, pct, detail):
+        items.append({"code": code, "label": label, "pct": (None if pct is None else round(float(pct), 1)), "weight": _SIHD_WEIGHTS[code], "level": _sihd_val_level(pct), "detail": detail})
+    # 1. cocok dengan sumber (setelah tarikan terakhir)
+    if last_src == "SiteDown" and last_ids is not None and td_df is not None:
+        A, B = set(act["Site_ID"]) if n else set(), set(last_ids)
+        uni = A | B
+        pct = 100.0 if not uni else 100.0 * len(A & B) / len(uni)
+        only_sheet, only_src = sorted(A - B), sorted(B - A)
+        det = "Daftar site down di Sheets sama dengan SiteDown pada tarikan terakhir." if not (only_sheet or only_src) else (
+            (f"Hanya di Sheets: {', '.join(only_sheet[:5])}{' …' if len(only_sheet) > 5 else ''}. " if only_sheet else "") +
+            (f"Hanya di SiteDown: {', '.join(only_src[:5])}{' …' if len(only_src) > 5 else ''}. " if only_src else "") +
+            ("Tarikan sedang ditahan menunggu konfirmasi HD." if held else ""))
+        add("sync", "Cocok dengan sumber", pct, det)
+    else:
+        add("sync", "Cocok dengan sumber", None, "Dihitung bila sumber SiteDown aktif." if last_src != "ENOM" else "Sumber cadangan ENOM aktif — pembandingan dilewati.")
+    # 2. kesegaran
+    if last_ok_age_s is not None:
+        iv = max(60, int(interval_s))
+        p1 = 100.0 if last_ok_age_s <= 1.5 * iv else max(0.0, 100.0 * (1 - (last_ok_age_s - 1.5 * iv) / (3.5 * iv)))
+        p2, det2 = 100.0, ""
+        pa = _sihd_val_dt(portal_at)
+        if pa is not None:
+            age_m = (now - pa).total_seconds() / 60.0
+            p2 = 100.0 if age_m <= 15 else max(0.0, 100.0 * (1 - (age_m - 15) / 45.0))
+            det2 = f" · data sumber dibuat {int(max(0, age_m))} mnt lalu"
+        add("fresh", "Kesegaran data", min(p1, p2), f"Tarikan sukses terakhir {int(last_ok_age_s // 60)} mnt lalu (jeda {iv // 60} mnt)" + det2)
+    else:
+        add("fresh", "Kesegaran data", None, "Belum ada tarikan sukses.")
+    # 3-5. kualitas baris aktif
+    if n:
+        ok_t = 0
+        for _, r in act.iterrows():
+            d = _sihd_val_dt(r["Down_Sejak"])
+            if d is not None and d <= now + datetime.timedelta(minutes=5) and d >= now - datetime.timedelta(days=90):
+                ok_t += 1
+        add("time", "Jam down valid", 100.0 * ok_t / n, f"{ok_t} dari {n} site punya jam down yang masuk akal." if ok_t < n else f"Semua {n} site punya jam down yang masuk akal.")
+        dup = set()
+        if td_df is not None and not td_df.empty:
+            vc = td_df[td_df["Status"].astype(str).str.upper() == "DOWN"]["Site_ID"].value_counts()
+            dup = set(vc[vc > 1].index)
+        bad = [r["Site_ID"] for _, r in act.iterrows() if r["NOP"] in ("", SIHD_NOP_UNMAPPED) or not _clean_cell_str(r["Site_Name"]) or r["Site_ID"] in dup]
+        add("clean", "Data bersih (NOP/nama/duplikat)", 100.0 * (n - len(bad)) / n, "Tidak ada anomali." if not bad else f"Perlu dicek: {', '.join(bad[:6])}{' …' if len(bad) > 6 else ''} (NOP belum terpetakan / nama kosong / baris ganda).")
+        flagged = [r["Site_ID"] for _, r in act.iterrows() if _clean_cell_str(r["Penyebab_HD"]).startswith("Menunggu Sinkron")]
+        add("field", "Cocok dengan lapangan (HD)", 100.0 * (n - len(flagged)) / n,
+            "Tidak ada site yang ditandai HD 'sebenarnya UP'." if not flagged else f"HD menandai 'sebenarnya UP' padahal sumber masih down: {', '.join(flagged[:6])}{' …' if len(flagged) > 6 else ''}.")
+    else:
+        for c, lb in (("time", "Jam down valid"), ("clean", "Data bersih (NOP/nama/duplikat)"), ("field", "Cocok dengan lapangan (HD)")):
+            add(c, lb, 100.0 if td_df is not None else None, "Tidak ada site terdampak.")
+    # 6. tertangkap vs riwayat sumber
+    if audit and audit.get("ok") and audit.get("capture_pct") is not None:
+        miss = audit["missed"]
+        add("capture", "Tertangkap vs riwayat SiteDown", audit["capture_pct"],
+            (f"{audit['covered']} dari {audit['total']} kejadian down ≥{int(audit.get('min_minutes', 10))} mnt (sejak {audit['since'].strftime('%d/%m %H:%M')}) tercatat." if audit["total"] else "Belum ada kejadian pembanding.") +
+            (f" Terlewat: {', '.join(m['sid'] for m in miss[:6])}{' …' if len(miss) > 6 else ''}." if miss else ""))
+    else:
+        add("capture", "Tertangkap vs riwayat SiteDown", None, (audit or {}).get("reason") or "Riwayat SiteDown belum tersedia.")
+    avail = [i for i in items if i["pct"] is not None]
+    score = (sum(i["pct"] * i["weight"] for i in avail) / sum(i["weight"] for i in avail)) if avail else None
+    return {"score": (None if score is None else round(score, 1)), "level": _sihd_val_level(score), "items": items, "n_active": n}
+
+# ---------------------------------------------------------------------------
+# Antrean kerja HD, saran penyebab, ringkasan WhatsApp
+# ---------------------------------------------------------------------------
+_SIHD_SUGGEST_RULES = [
+    ("Menunggu Sinkron (Sebenarnya UP)", ("sebenarnya up", "sudah up")),
+    ("PLN Padam", ("mains fail", "ac fail", "mains", "pln", "listrik padam", "grid fail", "power outage", "ac power")),
+    ("Power / Baterai / Rectifier", ("batt", "baterai", "rectifier", "dc low", "low volt", "psu", "power module", "genset", "dc fail", "power fail", "dc power")),
+    ("Transmisi / FO Putus", ("fiber", "fo putus", " fo ", "link down", "transmi", "microwave", " mw ", "los ", "e1 ", "ne los", "backhaul", "ring")),
+    ("Solar Cell / SPS", ("solar", "sps", "panel surya")),
+    ("Akses / Izin Warga / Banjir / Cuaca", ("banjir", "akses", "izin", "warga", "cuaca", "longsor")),
+    ("Vandalisme / Pencurian", ("curi", "maling", "vandal", "theft", "dicuri")),
+    ("Hardware / RBS / Inverter", ("rbs", "bbu", "rru", "board", "hardware", "inverter", "cell down", "nodeb", "enodeb", "bts down", "unit rusak")),
+]
+
+def sihd_td_suggest(rca="", info="", kondisi=""):
+    """Saran penyebab dari RCA/alarm portal (HANYA saran — HD yang memutuskan). Return (penyebab | '', dasar)."""
+    t = " " + " ".join(_clean_cell_str(x) for x in (rca, info, kondisi)).lower() + " "
+    for cause, kws in _SIHD_SUGGEST_RULES:
+        for k in kws:
+            if k in t:
+                return cause, k.strip()
+    return "", ""
+
+def sihd_hd_queue(act, now=None, stale_h=_SIHD_STALE_REMARK_H, grace_min=_SIHD_NEW_GRACE_MIN):
+    """Antrean kerja: {belum[], basi[], baru[]} masing-masing list dict {sid,name,nop,age_min,reason}. Diurutkan yang paling lama dulu."""
+    now = now or datetime.datetime.now()
+    out = {"belum": [], "basi": [], "baru": []}
+    for _, r in (act.iterrows() if isinstance(act, pd.DataFrame) else []):
+        d = _sihd_val_dt(r.get("Down_Sejak"))
+        age = int((now - d).total_seconds() // 60) if d else None
+        has = bool(_clean_cell_str(r.get("Penyebab_HD")) or _clean_cell_str(r.get("Kondisi_HD")))
+        item = {"sid": r.get("Site_ID"), "name": r.get("Site_Name"), "nop": r.get("NOP"), "age_min": age}
+        if not has:
+            (out["baru"] if (age is not None and age < grace_min) else out["belum"]).append(dict(item, reason="belum di-remark"))
+        else:
+            ru = _sihd_val_dt(r.get("Remark_Updated_At"))
+            if ru is not None and (now - ru) > datetime.timedelta(hours=stale_h) and (age is None or age > stale_h * 60):
+                out["basi"].append(dict(item, reason=f"remark terakhir {int((now - ru).total_seconds() // 3600)} j lalu"))
+    for k in out:
+        out[k].sort(key=lambda x: -(x["age_min"] or 0))
+    return out
+
+def sihd_td_wa_text(act, pic_map=None, now=None, hd="", nop=None):
+    """Ringkasan site terdampak untuk ditempel ke WhatsApp (per NOP, terlama dulu)."""
+    now = now or datetime.datetime.now()
+    pic_map = pic_map or {}
+    hari = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"][now.weekday()]
+    bulan = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"][now.month - 1]
+    rows = [r for _, r in act.iterrows() if (not nop or r["NOP"] == nop)] if isinstance(act, pd.DataFrame) and not act.empty else []
+    n_rm = sum(1 for r in rows if _clean_cell_str(r["Penyebab_HD"]) or _clean_cell_str(r["Kondisi_HD"]))
+    lines = [f"*SITE TERDAMPAK{(' — ' + nop.upper()) if nop else ' KALIMANTAN'}*", f"{hari}, {now.day} {bulan} {now.year} {now.strftime('%H:%M')} WIB",
+             f"Total down: {len(rows)} | Sudah ada remark: {n_rm} | Belum: {len(rows) - n_rm}", ""]
+    by = {}
+    for r in rows:
+        by.setdefault(r["NOP"], []).append(r)
+    for k in sorted(by, key=lambda x: (SIHD_5_NOPS.index(x) if x in SIHD_5_NOPS else 9, x)):
+        lines.append(f"*{k.upper()} ({len(by[k])})*")
+        for r in sorted(by[k], key=lambda x: _clean_cell_str(x["Down_Sejak"])):
+            d = _sihd_val_dt(r["Down_Sejak"])
+            age = _sihd_td_fmt_age(d, now) if d else "-"
+            pen = _clean_cell_str(r["Penyebab_HD"]) or "belum ada remark"
+            pic = pic_map.get(r["Site_ID"], "")
+            lines.append(f"• {r['Site_ID']} {r['Site_Name']} — {age} — {pen}" + (f" — PIC: {pic}" if pic else ""))
+            if _clean_cell_str(r["Kondisi_HD"]):
+                lines.append(f"   ↳ {_clean_cell_str(r['Kondisi_HD'])[:140]}")
+        lines.append("")
+    if hd:
+        lines.append(f"_HD: {hd}_")
+    return "\n".join(lines).strip()
+
+# ---------------------------------------------------------------------------
+# Tindakan UI (callback) + panel
+# ---------------------------------------------------------------------------
+def sihd_td_bulk_apply():
+    """Isi cepat: satu penyebab/kondisi ➔ banyak site (hanya yang BELUM punya remark; HD lain tidak tertimpa)."""
+    ss = st.session_state
+    ctx = ss.get("sihd_bulk_ctx") or {}
+    sel = list(ss.get("sihd_bulk_sel") or [])
+    cause = ss.get("sihd_bulk_cause")
+    kond = _clean_cell_str(ss.get("sihd_bulk_kond")).strip()
+    if not sel:
+        ss["sihd_td_flash"] = ("info", "Pilih dulu site yang mau diisi.")
+        return
+    if not cause or cause not in SIHD_TD_CAUSES:
+        ss["sihd_td_flash"] = ("info", "Pilih penyebabnya dulu.")
+        return
+    if cause.startswith("Lainnya") and not kond:
+        ss["sihd_td_flash"] = ("warn", "Penyebab 'Lainnya' wajib disertai kondisi/remark — isi kolom kondisi.")
+        return
+    who = _clean_cell_str(ss.get("sihd_hd_name_aktif")).strip() or "Helpdesk"
+    now_s = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    updates, expected, sids = [], {}, []
+    for lbl in sel:
+        m = ctx.get(lbl)
+        if not m:
+            continue
+        updates.append((m["eid"], {"Penyebab_HD": cause, "Kondisi_HD": kond, "HD_PIC": who, "Remark_Updated_At": now_s}))
+        expected[m["eid"]] = {"Penyebab_HD": "", "Kondisi_HD": ""}
+        sids.append(m["sid"])
+    if not updates:
+        return
+    rs = _sihd_tbl_update(SIHD_TD_CFG, updates, expected=expected, detail=True)
+    if not rs["ok"]:
+        ss["sihd_td_flash"] = ("err", "❌ Gagal menyimpan ke Google Sheets (koneksi/limit). Belum ada yang tersimpan — coba lagi.")
+        return
+    skipped = {c[0] for c in rs["conflicts"]} | set(rs["missing"])
+    done = [s for (k, _), s in zip(updates, sids) if k not in skipped]
+    msg = f"✅ {len(done)} site diisi '{cause}': {', '.join(done[:6])}{' …' if len(done) > 6 else ''}"
+    lvl = "ok"
+    if skipped:
+        lvl = "warn"
+        msg += f"  \n⚠️ {len(skipped)} site sudah diisi HD lain — tidak ditimpa."
+        _sihd_tbl_load(SIHD_TD_CFG, force=True)
+    ss["sihd_bulk_sel"] = []
+    ss["sihd_bulk_kond"] = ""
+    ss["sihd_td_last_save"] = f"{now_s[11:16]} WIB · isi cepat {len(done)} site · oleh {who}"
+    ss["sihd_td_flash"] = (lvl, msg)
+
+def sihd_val_backfill_click():
+    ss = st.session_state
+    sh = _sihd_td_shared()
+    who = _clean_cell_str(ss.get("sihd_hd_name_aktif")).strip() or "Helpdesk"
+    r = sihd_val_backfill_run(sh.get("vc_trend"), hd=who)
+    ss["sihd_td_flash"] = (("ok" if r["added"] else "info") if r["ok"] else "err", ("✅ " if r["added"] else ("ℹ️ " if r["ok"] else "❌ ")) + r["msg"])
+
+def sihd_val_current(td_df):
+    """(hasil skor, audit) dari data bersama; audit di-cache per (riwayat, versi data) supaya render ringan."""
+    sh = _sihd_td_shared()
+    now = datetime.datetime.now()
+    trend = sh.get("vc_trend")
+    key = ((trend or {}).get("at"), sh.get("ver"), 0 if td_df is None else len(td_df))
+    cache = sh.get("val_cache")
+    if cache and cache[0] == key:
+        au = cache[1]
+    else:
+        au = sihd_val_audit(trend, td_df, now, min_minutes=_sihd_val_min_minutes()) if trend else None
+        sh["val_cache"] = (key, au)
+    last_ok = sh.get("last_ok", 0.0)
+    chk = sihd_val_check(td_df, now, last_ids=sh.get("last_ids"), last_src=sh.get("last_src", ""), last_ok_age_s=(time.time() - last_ok) if last_ok else None,
+                         interval_s=int(sh.get("interval", 300)), portal_at=((sh.get("last_ok_res") or {}).get("portal_at") or ""), audit=au,
+                         held=bool((sh.get("last_res") or {}).get("held")))
+    return chk, au
+
+def _sihd_val_panel(td_df, act, now):
+    """Baris ringkas validitas + antrean HD + rincian (expander)."""
+    chk, au = sihd_val_current(td_df)
+    q = sihd_hd_queue(act, now)
+    n = len(act)
+    n_rm = int(((act["Penyebab_HD"].astype(str).str.strip() != "") | (act["Kondisi_HD"].astype(str).str.strip() != "")).sum()) if n else 0
+    rm_pct = (100.0 * n_rm / n) if n else 100.0
+    perlu = len(q["belum"]) + len(q["basi"])
+    col = {"ok": "#10b981", "warn": "#f59e0b", "err": "#ef4444", "na": "#94a3b8"}
+    sc = chk["score"]
+    tiles = [(f"{sc:.1f}%" if sc is not None else "—", "Validitas data", col[chk["level"]], f"target ≥ {SIHD_VAL_TARGET:.0f}% · " + ("✅ terpenuhi" if (sc is not None and sc >= SIHD_VAL_TARGET) else "perlu dicek — lihat rincian")),
+             (f"{rm_pct:.0f}%", "Remark HD terisi", "#10b981" if rm_pct >= 80 else "#f59e0b", f"{n_rm} dari {n} site"),
+             (perlu, "Perlu tindakan HD", "#ef4444" if perlu else "#10b981", f"{len(q['belum'])} belum di-remark · {len(q['basi'])} remark basi (> {_SIHD_STALE_REMARK_H} j)")]
+    cap = next((i for i in chk["items"] if i["code"] == "capture"), None)
+    if cap and cap["pct"] is not None:
+        tiles.append((f"{cap['pct']:.0f}%", "Tertangkap vs riwayat", col[cap["level"]], f"kejadian down ≥{int(_sihd_val_min_minutes())} mnt, 24 jam terakhir"))
+    st.markdown(_sihd_tiles_html(tiles), unsafe_allow_html=True)
+    with st.expander("🛡️ Rincian validitas & audit terhadap riwayat SiteDown", expanded=(chk["level"] in ("warn", "err"))):
+        rows = [{"Pemeriksaan": i["label"], "Skor": ("—" if i["pct"] is None else f"{i['pct']:.1f}%"), "Bobot": i["weight"],
+                 "Status": {"ok": "✅", "warn": "🟠", "err": "🔴", "na": "⚪"}[i["level"]], "Keterangan": i["detail"]} for i in chk["items"]]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        st.caption("Skor = rata-rata berbobot dari pemeriksaan yang datanya tersedia. Skor MENGUKUR validitas — bukan jaminan; bila di bawah target, rincian di atas menunjuk penyebabnya.")
+        if au and au.get("ok") and au["missed"]:
+            ended = [m for m in au["missed"] if not m.get("ongoing")]
+            st.warning(f"⚠️ {len(au['missed'])} kejadian down di riwayat SiteDown belum tercatat di Sheets ({len(ended)} sudah berakhir, {len(au['missed']) - len(ended)} masih berjalan).")
+            st.dataframe(pd.DataFrame([{"Site": m["sid"], "Nama": m["name"], "NOP": m["nop"], "Mulai (perkiraan)": m["start"].strftime("%d/%m %H:%M"),
+                                        "Selesai (perkiraan)": (m["end"].strftime("%d/%m %H:%M") if m.get("end") else "masih down"), "Lama (mnt)": m["mins"]} for m in au["missed"][:50]]),
+                         hide_index=True, use_container_width=True)
+            if ended:
+                st.button(f"🧩 Pulihkan {len(ended)} kejadian yang terlewat", key="btn_sihd_val_bf", on_click=sihd_val_backfill_click,
+                          help="Menambahkan episode dari riwayat SiteDown (ditandai Sumber 'SiteDown-Riwayat', jam perkiraan). Yang masih berjalan akan tercatat oleh tarikan berikutnya.")
+        bf = _sihd_td_shared().get("bf_res")
+        if bf and bf.get("added"):
+            st.caption(f"🧩 Pemulihan otomatis terakhir {bf['ts'][11:16]} WIB: {bf['msg']}")
+
+def _sihd_bulk_ui(shown, pic_map=None):
+    """Isi cepat: pilih banyak site tanpa remark ➔ satu penyebab."""
+    ss = st.session_state
+    cand = [r for r in shown if not (_clean_cell_str(r["Penyebab_HD"]) or _clean_cell_str(r["Kondisi_HD"]))]
+    with st.expander(f"⚡ Isi cepat banyak site sekaligus ({len(cand)} belum di-remark pada tampilan ini)", expanded=False):
+        if not cand:
+            st.caption("Semua site pada tampilan ini sudah punya remark.")
+            return
+        ctx, labels = {}, []
+        for r in cand:
+            sug, why = sihd_td_suggest(r["RCA_Portal"], r["Info_Portal"])
+            d = _sihd_val_dt(r["Down_Sejak"])
+            lbl = f"{r['Site_ID']} · {r['Site_Name'][:24]} · {_sihd_td_fmt_age(d, datetime.datetime.now()) if d else '-'}" + (f" · saran: {sug}" if sug else "")
+            ctx[lbl] = {"eid": r["Episode_ID"], "sid": r["Site_ID"]}
+            labels.append(lbl)
+        ss["sihd_bulk_ctx"] = ctx
+        ss["sihd_bulk_sel"] = [x for x in (ss.get("sihd_bulk_sel") or []) if x in ctx]
+        c1, c2 = st.columns([1.4, 1])
+        c1.multiselect("Site yang diisi (boleh banyak)", labels, key="sihd_bulk_sel")
+        c2.selectbox("Down karena", ["— pilih penyebab —"] + SIHD_TD_CAUSES, key="sihd_bulk_cause")
+        st.text_input("Kondisi / remark (opsional, wajib bila 'Lainnya')", key="sihd_bulk_kond", max_chars=400)
+        st.button("✅ Terapkan ke site terpilih", key="btn_sihd_bulk", on_click=sihd_td_bulk_apply)
+        st.caption("Hanya mengisi site yang belum punya remark — remark HD lain tidak akan tertimpa. 'Saran' dibaca dari alarm/RCA portal; HD yang memutuskan.")
+
+def _sihd_wa_ui(act, pic_map, nop_pick, hd):
+    with st.expander("📋 Ringkasan untuk WhatsApp (salin & kirim ke grup)", expanded=False):
+        txt = sihd_td_wa_text(act, pic_map, hd=hd, nop=None if nop_pick in (None, "Semua NOP") else nop_pick)
+        st.code(txt, language="text")
+        st.caption("Klik ikon salin di pojok kanan atas kotak. Mengikuti pilihan NOP di atas.")
+
+# =========================================================================
+# 🔁 SINKRON OTOMATIS TANPA PUTUS — worker latar belakang (1 per proses server) menarik ENOM tiap N menit,
+#    walau tidak ada yang membuka halaman. Hasil disimpan ke Google Sheets; sesi HD hanya MEMBACA & diberi tahu.
+#    • Pengaturan (jeda, aktif/mati, zona waktu, SSL) tersimpan di sheet SiHD_Config ➔ bertahan setelah restart.
+#    • Bila ada >1 proses server: "lease" di SiHD_Config memastikan hanya satu worker yang menarik.
+#    • Worker mati/tertidur? Setiap halaman SiHD dibuka, worker dicek & dihidupkan lagi + tarikan susulan bila data basi.
+# =========================================================================
+COLS_SIHD_CF = ["Kunci", "Nilai", "Diubah", "Oleh"]
+SIHD_CF_CFG = {"sheet": "SiHD_Config", "cols": COLS_SIHD_CF, "key": "Kunci", "p": "sihd_cf"}
+SIHD_SYNC_MIN_CHOICES = [2, 3, 5, 10, 15, 30]
+
+def _sihd_cf_read():
+    """Seluruh pengaturan tersimpan {kunci: nilai}. Raise bila sheet tak terbaca."""
+    ss = _sihd_ss()
+    df = _sihd_tbl_load(SIHD_CF_CFG, force=True)
+    if not ss.get("sihd_cf_load_ok"):
+        raise RuntimeError("SiHD_Config tidak terbaca")
+    return {str(k): str(v) for k, v in zip(df["Kunci"], df["Nilai"]) if str(k).strip()}
+
+def _sihd_cf_set(key, val, who="Auto-Sync"):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        cur = _sihd_cf_read()
+    except Exception:
+        return False
+    if key in cur:
+        return bool(_sihd_tbl_update(SIHD_CF_CFG, [(key, {"Nilai": str(val), "Diubah": ts, "Oleh": who})]))
+    return bool(_sihd_tbl_append(SIHD_CF_CFG, [{"Kunci": key, "Nilai": str(val), "Diubah": ts, "Oleh": who}]))
+
+def sihd_worker_load_settings(sh):
+    """Baca pengaturan tersimpan ➔ shared state (dipanggil worker tiap ±10 menit & saat start)."""
+    cf = _sihd_cf_read()
+    try:
+        sh["interval"] = min(3600, max(120, int(float(cf.get("sync_interval_min", "5")) * 60)))
+    except Exception:
+        pass
+    if "sync_enabled" in cf:
+        sh["enabled"] = cf["sync_enabled"].strip() not in ("0", "false", "False", "off")
+    if "tz_mode" in cf:
+        v = cf["tz_mode"].strip()
+        sh["tz_mode"] = "auto" if v in ("", "auto") else (int(v) if re.fullmatch(r"-?\d+", v) else "auto")
+    if "ssl_fallback" in cf:
+        sh["ssl_fb"] = cf["ssl_fallback"].strip() not in ("0", "false", "False", "off")
+    if cf.get("td_source", "").strip() in ("auto", "vercel", "enom"):
+        sh["src"] = cf["td_source"].strip()
+    if "td_potential" in cf:
+        sh["pot"] = cf["td_potential"].strip() in ("1", "true", "True", "on")
+    if "td_overlay" in cf:
+        sh["ovl"] = cf["td_overlay"].strip() not in ("0", "false", "False", "off")
+    if "td_backfill" in cf:
+        sh["bf"] = cf["td_backfill"].strip() not in ("0", "false", "False", "off")
+    if cf.get("td_vercel_url", "").strip().startswith("http"):
+        sh["vc_url"] = cf["td_vercel_url"].strip()
+    return cf
+
+def _sihd_pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True
+
+def _sihd_lease_ok(sh, interval):
+    """True bila worker ini boleh menarik. Hanya satu worker (proses) aktif pada satu waktu — lease disimpan di SiHD_Config."""
+    me, now_t = sh["owner"], time.time()
+    try:
+        cur = (_sihd_cf_read().get("worker_lease") or "").strip()
+    except Exception:
+        return True                                           # sheet tak terbaca ➔ tetap tarik (penyimpanan sendiri aman: gagal = tak ada yang berubah)
+    parts = cur.split("|")
+    if len(parts) >= 4:
+        owner = "|".join(parts[:3])
+        try:
+            exp = float(parts[3])
+        except Exception:
+            exp = 0.0
+        if owner != me and exp > now_t and not (parts[0] == me.split("|")[0] and not _sihd_pid_alive(parts[1])):
+            sh["lease_other"] = owner
+            return False
+    sh["lease_other"] = ""
+    _sihd_cf_set("worker_lease", f"{me}|{int(now_t + 2 * interval + 45)}")
+    return True
+
+def _sihd_worker_cfg(sh):
+    c = _sihd_default_cfg()
+    ov = sh.get("cfg") or {}
+    for k in ("base", "endpoint", "user", "pass", "vercel_url"):
+        if ov.get(k):
+            c[k] = ov[k]
+    c["ssl_fallback"] = bool(sh.get("ssl_fb", True))
+    c["tz"] = sh.get("tz_mode", "auto")
+    c["source"] = sh.get("src") or ov.get("source") or c["source"]
+    c["potential"] = bool(sh.get("pot", ov.get("potential", False)))
+    c["overlay"] = bool(sh.get("ovl", ov.get("overlay", True)))
+    c["backfill"] = bool(sh.get("bf", ov.get("backfill", True)))
+    if sh.get("vc_url"):
+        c["vercel_url"] = sh["vc_url"]
+    return c
+
+def _sihd_worker_tick(sh):
+    now_t = time.time()
+    if now_t - sh.get("cfg_loaded", 0.0) > 600:
+        sh["cfg_loaded"] = now_t
+        try:
+            sihd_worker_load_settings(sh)
+        except Exception:
+            pass
+    if not sh.get("enabled", True):
+        return
+    interval = max(120, int(sh.get("interval", 300)))
+    wait = min(interval, 120) if sh["last_fail"] > sh["last_ok"] else interval          # gagal ➔ coba lagi lebih cepat (maks tiap 2 menit)
+    if now_t - sh["last_attempt"] < wait:
+        return
+    if not _sihd_lease_ok(sh, interval):
+        return
+    sihd_td_pull_guarded(wait_s=0, min_gap=wait, attempts=2, hd="Auto-Sync", site_master=sh.get("site_master") or {},
+                         cfg=_sihd_worker_cfg(sh), timeout=(6, 25))
+
+def _sihd_worker_loop(sh):
+    _SIHD_TLS.ss = {}                                         # thread ini tak punya st.session_state ➔ pakai dict sendiri
+    try:
+        import logging
+        for nm in ("streamlit.runtime.scriptrunner_utils.script_run_context", "streamlit.runtime.scriptrunner.script_run_context",
+                   "streamlit.runtime.state.session_state_proxy"):
+            logging.getLogger(nm).setLevel(logging.ERROR)
+    except Exception:
+        pass
+    while not sh["stop"].is_set():
+        sh["hb"] = time.time()
+        try:
+            _sihd_worker_tick(sh)
+        except Exception as e_w:
+            sh["last_err"] = f"{type(e_w).__name__}: {str(e_w)[:120]}"
+        sh["stop"].wait(15)
+
+def sihd_worker_alive(sh=None):
+    sh = sh or _sihd_td_shared()
+    th = sh.get("thread")
+    return bool(th is not None and th.is_alive() and (time.time() - sh.get("hb", 0.0)) < 120)
+
+def sihd_worker_ensure(site_master=None, cfg=None):
+    """Pastikan worker hidup (idempoten). Dipanggil tiap halaman SiHD dirender — murah (cek thread saja)."""
+    import threading
+    sh = _sihd_td_shared()
+    if site_master:
+        sh["site_master"] = site_master
+    if cfg:
+        sh["cfg"] = cfg
+    th = sh.get("thread")
+    if th is not None and th.is_alive():
+        return True
+    lock = sh.setdefault("start_lock", threading.Lock())
+    with lock:
+        th = sh.get("thread")
+        if th is not None and th.is_alive():
+            return True
+        try:
+            sh["stop"].clear()
+            t = threading.Thread(target=_sihd_worker_loop, args=(sh,), name="sihd-sync", daemon=True)
+            sh["thread"], sh["started"], sh["hb"] = t, time.time(), time.time()
+            t.start()
+            return True
+        except Exception as e_t:
+            sh["last_err"] = f"Worker gagal start: {e_t}"
+            return False
+
+def sihd_settings_save():
+    """Tombol 💾 Simpan pengaturan sinkron: terapkan langsung + simpan ke SiHD_Config (bertahan setelah restart)."""
+    ss = st.session_state
+    sh = _sihd_td_shared()
+    who = _clean_cell_str(ss.get("sihd_hd_name_aktif")).strip() or "Helpdesk"
+    mins = int(ss.get("sihd_set_min", 5) or 5)
+    en = bool(ss.get("sihd_set_enabled", True))
+    tzv = SIHD_TZ_CHOICES.get(ss.get("sihd_td_set_tz"), "auto")
+    fb = bool(ss.get("sihd_td_set_sslfb", True))
+    src = SIHD_SRC_CHOICES.get(ss.get("sihd_td_set_src"), sh.get("src", SIHD_SRC_DEFAULT))
+    pot, ovl = bool(ss.get("sihd_td_set_pot", False)), bool(ss.get("sihd_td_set_ovl", True))
+    bf = bool(ss.get("sihd_td_set_bf", True))
+    vcu = (ss.get("sihd_td_set_vc") or "").strip() or SIHD_VC_URL_DEFAULT
+    sh.update({"interval": min(3600, max(120, mins * 60)), "enabled": en, "tz_mode": tzv, "ssl_fb": fb, "src": src, "pot": pot, "ovl": ovl, "bf": bf, "vc_url": vcu,
+               "cfg": sihd_td_get_cfg()})
+    if en:
+        sihd_worker_ensure()
+    ok = all([_sihd_cf_set("sync_interval_min", mins, who), _sihd_cf_set("sync_enabled", "1" if en else "0", who),
+              _sihd_cf_set("tz_mode", tzv, who), _sihd_cf_set("ssl_fallback", "1" if fb else "0", who), _sihd_cf_set("td_source", src, who),
+              _sihd_cf_set("td_potential", "1" if pot else "0", who), _sihd_cf_set("td_overlay", "1" if ovl else "0", who), _sihd_cf_set("td_backfill", "1" if bf else "0", who), _sihd_cf_set("td_vercel_url", vcu, who)])
+    ss["sihd_td_flash"] = ("ok", f"✅ Pengaturan sinkron tersimpan: tiap {mins} menit · {'aktif' if en else 'dimatikan'} · zona waktu {ss.get('sihd_td_set_tz') or 'Otomatis'}."
+                           if ok else "⚠️ Pengaturan berlaku sekarang, tetapi gagal disimpan ke sheet SiHD_Config (koneksi/limit) — setelah restart kembali ke bawaan.")
+
+def sihd_td_test_connection(site_master=None):
+    """Tes koneksi ke sumber TANPA menyimpan apa pun: tampilkan strategi yang berhasil, jumlah site, hasil kalibrasi jam, dan contoh data."""
+    ss = st.session_state
+    cfg = sihd_td_get_cfg()
+    sh = _sihd_td_shared()
+    src = cfg.get("source") or SIHD_SRC_DEFAULT
+    vc_msg = ""
+    if src in ("auto", "vercel"):
+        payload, vdiag = sihd_vc_fetch(cfg.get("vercel_url"), attempts=1, timeout=(6, 25))
+        if payload is not None:
+            norm = sihd_vc_normalize(payload, site_master, include_potential=bool(cfg.get("potential")), srv_dt=_sihd_hdr_dt_wib(vdiag.get("srv_date")))
+            ov_note = ""
+            if cfg.get("overlay", True) and cfg.get("user"):
+                raw, note = sihd_enomjson_fetch(cfg)
+                if raw is None:
+                    ov_note = note or "ENOM tidak terbaca"
+                else:
+                    ov, n_mbp = sihd_enomjson_overlay(raw, set(norm["Site_ID"]) if not norm.empty else set())
+                    ov_note = f"ENOM terhubung · {n_mbp} unit MBP · {len(ov)} site down punya info MBP"
+            vdiag["overlay"] = ov_note
+            ss["sihd_td_test"] = {"ok": True, "diag": vdiag, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "n_rec": len(payload.get("sites") or []),
+                                  "n_site": len(norm), "calib": norm.attrs.get("calib") or {}, "sumber": "SiteDown",
+                                  "sample": norm.head(6)[["Site_ID", "NOP", "Aging", "Down_Sejak"]].rename(columns={"Aging": "Lama_Down"}) if not norm.empty else norm}
+            return ss["sihd_td_test"]
+        vc_msg = vdiag.get("message") or "gagal"
+        if src == "vercel":
+            ss["sihd_td_test"] = {"ok": False, "diag": vdiag, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+            return ss["sihd_td_test"]
+    recs, diag = sihd_td_fetch(endpoint=cfg["endpoint"], base_url=cfg["base"], username=cfg["user"], password=cfg["pass"], attempts=1,
+                               allow_insecure=bool(cfg.get("insecure") or sh.get("ssl_bad")), ssl_fallback=bool(cfg.get("ssl_fallback", True)), timeout=(6, 25))
+    if vc_msg:
+        diag["message"] = f"SiteDown: {vc_msg} · ENOM: {diag.get('message') or 'OK'}"
+        diag["strategy"] = "CADANGAN ENOM (SiteDown gagal) · " + (diag.get("strategy") or "")
+    out = {"ok": recs is not None, "diag": diag, "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "sumber": "ENOM"}
+    if recs is not None:
+        ref = _sihd_hdr_dt_wib(diag.get("srv_modified")) or _sihd_hdr_dt_wib(diag.get("srv_date"))
+        norm = sihd_td_normalize(recs, site_master, tz_mode=cfg.get("tz", "auto"), ref_now=ref, tz_last=sh.get("tz_last"),
+                                 meta_updated=(diag.get("meta") or {}).get("updated", ""), ref_exact=ref is not None)
+        out.update({"n_rec": len(recs), "n_site": len(norm), "calib": (getattr(norm, "attrs", None) or {}).get("calib") or {},
+                    "sample": norm.head(6)[["Site_ID", "NOP", "Down_Asli", "Down_Sejak"]] if not norm.empty else norm})
+    ss["sihd_td_test"] = out
+    return out
+
+def _sihd_fmt_dur_s(sec):
+    sec = int(max(0, sec))
+    if sec < 90:
+        return "baru saja"
+    m = sec // 60
+    return f"{m} mnt lalu" if m < 90 else (f"{m // 60} jam lalu" if m < 2880 else f"{m // 1440} hari lalu")
+
+def sihd_sync_status():
+    """Ringkasan status sinkron (murni, mudah diuji) ➔ dict {level, title, lines[], banner}."""
+    sh = _sihd_td_shared()
+    now_t = time.time()
+    alive = sihd_worker_alive(sh)
+    interval = int(sh.get("interval", 300))
+    last = sh.get("last_res")
+    last_ok_res = sh.get("last_ok_res")
+    out = {"level": "ok", "title": "", "lines": [], "alive": alive, "interval": interval}
+    if not sh.get("enabled", True):
+        out.update({"level": "off", "title": "⚪ Sinkron otomatis DIMATIKAN — data hanya diperbarui lewat tombol 🔄 Tarik."})
+        return out
+    if sh.get("last_ok", 0) <= 0 and sh.get("last_fail", 0) <= 0:
+        out.update({"level": "wait", "title": "🟡 Menunggu tarikan pertama dari SiteDown/ENOM…"})
+        return out
+    ok_t, fail_t = sh.get("last_ok", 0.0), sh.get("last_fail", 0.0)
+    nxt = max(ok_t, sh.get("last_attempt", 0.0)) + (min(interval, 120) if fail_t > ok_t else interval)
+    nxt_s = datetime.datetime.fromtimestamp(max(nxt, now_t)).strftime("%H:%M")
+    if fail_t > ok_t:
+        msg = ((last or {}).get("message") or "").replace("❌ ", "")[:160]
+        out.update({"level": "err", "title": f"🔴 Tarikan GAGAL {sh.get('fails', 1)}× berturut-turut — data lama tetap aman. Coba lagi ±{nxt_s} WIB.",
+                    "lines": [f"Penyebab: {msg}" + (f" · Tarikan sukses terakhir: {datetime.datetime.fromtimestamp(ok_t).strftime('%H:%M')} WIB ({_sihd_fmt_dur_s(now_t - ok_t)})" if ok_t else "")]})
+    else:
+        lvl = "ok" if alive else "warn"
+        who = "Sinkron otomatis AKTIF" if alive else "Worker sinkron tidak berjalan (data diperbarui saat halaman dibuka)"
+        out.update({"level": lvl, "title": f"{'🟢' if lvl == 'ok' else '🟠'} {who} · tiap {interval // 60} mnt · tarikan terakhir {datetime.datetime.fromtimestamp(ok_t).strftime('%H:%M:%S')} WIB ({_sihd_fmt_dur_s(now_t - ok_t)}) · berikutnya ±{nxt_s}"})
+    if sh.get("lease_other") and not alive:
+        out["lines"].append("ℹ️ Worker proses server lain sedang bertugas menarik data.")
+    lr = last_ok_res or {}
+    pa = lr.get("portal_at") or ""
+    if pa:
+        try:
+            age = (datetime.datetime.now() - datetime.datetime.strptime(pa[:16], "%Y-%m-%d %H:%M")).total_seconds() / 60.0
+        except Exception:
+            age = None
+        if age is not None:
+            if age > 25:
+                out["lines"].append(f"⚠️ Data PORTAL sendiri dibuat {pa[11:16]} WIB — sudah {int(age)} menit; portal belum memperbarui datanya (bukan masalah SiDATA).")
+                if out["level"] == "ok":
+                    out["level"] = "warn"
+            else:
+                out["lines"].append(f"🕒 Data portal dibuat {pa[11:16]} WIB (±{max(0, int(age))} mnt lalu) — segar.")
+    cal = lr.get("calib") or {}
+    sm_ = lr.get("sumber") or ""
+    if sm_ == "SiteDown":
+        ov_ = (lr.get("diag") or {}).get("overlay") or ""
+        out["lines"].append("📡 Sumber: SiteDown (Vercel /api/noc-data) — jam down = jam data − durasi (WIB)." + (f" · {ov_}" if ov_ else ""))
+    elif sm_ == "ENOM" and (last or {}).get("sumber") == "ENOM":
+        out["lines"].append("📡 Sumber: ENOM data.json" + (" (CADANGAN — SiteDown sedang gagal)" if "CADANGAN" in str(lr.get("message", "")) else "") + ".")
+    if cal and sm_ != "SiteDown":
+        out["lines"].append(f"🕰️ Jam portal: {cal.get('label', 'WIB')}.")
+    if (lr.get("diag") or {}).get("ssl_bypassed") or sh.get("ssl_bad"):
+        out["lines"].append("🔓 Sertifikat SSL portal tidak valid — ditarik tanpa verifikasi (data baca-saja).")
+    if (last or {}).get("held"):
+        out["lines"].append("⏸️ " + last["held"])
+    return out
+
+def sihd_td_reload_now():
+    ss = st.session_state
+    sh = _sihd_td_shared()
+    _sihd_tbl_load(SIHD_TD_CFG, force=True)
+    ss["sihd_td_seen_ver"], ss["sihd_td_seen_chg"] = sh.get("ver", 0), sh.get("chg", 0)
+
+def _sihd_sync_strip_body():
+    ss = st.session_state
+    sh = _sihd_td_shared()
+    stt = sihd_sync_status()
+    tone = {"ok": ("#065f46", "#ecfdf5", "#10b981"), "warn": ("#92400e", "#fffbeb", "#f59e0b"), "err": ("#991b1b", "#fef2f2", "#ef4444"),
+            "wait": ("#92400e", "#fffbeb", "#f59e0b"), "off": ("#374151", "#f3f4f6", "#9ca3af")}.get(stt["level"], ("#1f2937", "#f3f4f6", "#9ca3af"))
+    body = f"<b>{_esc(stt['title'])}</b>" + "".join(f"<div style='margin-top:2px'>{_esc(x)}</div>" for x in stt["lines"])
+    st.markdown(f"<div style='border-left:5px solid {tone[2]};background:{tone[1]};color:{tone[0]};padding:8px 12px;border-radius:10px;font-size:.84rem;line-height:1.35;margin:2px 0 6px 0'>{body}</div>",
+                unsafe_allow_html=True)
+    if "sihd_td_seen_chg" not in ss:
+        ss["sihd_td_seen_ver"], ss["sihd_td_seen_chg"] = sh.get("ver", 0), sh.get("chg", 0)
+    if ss.get("sihd_td_seen_chg") != sh.get("chg", 0):
+        c1, c2 = st.columns([3.2, 1])
+        c1.info(f"🔔 Pembaruan dari portal {sh.get('chg_at', '')} WIB: {sh.get('chg_msg', '')}. Tabel di bawah akan ikut diperbarui saat Anda berinteraksi, atau muat sekarang "
+                f"(**tekan 💾 Simpan dulu** bila sedang mengisi remark).")
+        if c2.button("🔄 Muat sekarang", key="btn_sihd_reload_now", use_container_width=True):
+            sihd_td_reload_now()
+            ss["_sihd_full_rerun"] = True
+            st.rerun()
+
+def _sihd_live_fragment(fn):
+    """Fragment yang menyegarkan dirinya tiap 20 detik (status sinkron hidup tanpa memuat ulang halaman / mengganggu isian)."""
+    f = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
+    if f is None:
+        return fn
+    try:
+        return f(run_every=20)(fn)
+    except TypeError:
+        try:
+            return f(fn)
+        except Exception:
+            return fn
+    except Exception:
+        return fn
+
+@_sihd_live_fragment
+def _sihd_sync_strip():
+    try:
+        _sihd_sync_strip_body()
+    except Exception as e_s:
+        st.caption(f"Status sinkron tidak tersedia: {e_s}")
+
+# =========================================================================
+# 📈 RIWAYAT & ANALISA — riwayat down per site, pergerakan tim, analisa "bisa di-backup MBP atau tidak", laporan Excel
+#    Semua fungsi analisa MURNI (DataFrame in ➔ DataFrame out) agar mudah diuji; tampilan ada di render_sihd_analisa().
+# =========================================================================
+SIHD_ANA_PERIODS = ["Hari ini", "7 hari", "30 hari", "Bulan ini", "Semua"]
+SIHD_ANA_SPEED_KMH = 40.0          # kecepatan rata-rata MBP di jalan Kalimantan (perkiraan ETA)
+SIHD_ANA_ROAD_FACTOR = 1.35        # jarak jalan ≈ garis lurus × 1.35 (sama dengan perhitungan dispatch lain di SiDATA)
+
+def _ana_dt(v):
+    s = _clean_cell_str(v)
+    if not s:
+        return None
+    try:
+        t = pd.to_datetime(s[:19], errors="coerce")
+        return None if pd.isna(t) else t.to_pydatetime().replace(tzinfo=None)
+    except Exception:
+        return None
+
+def _ana_ok_dt(v):
+    """True untuk datetime nyata (pandas mengubah None di kolom tanggal menjadi NaT — yang juga lolos isinstance(datetime))."""
+    return isinstance(v, datetime.datetime) and not pd.isna(v)
+
+def _ana_num(v):
+    s = _clean_cell_str(v).replace(",", ".")
+    m = re.search(r"-?\d+(?:\.\d+)?", s)
+    try:
+        return float(m.group(0)) if m else None
+    except Exception:
+        return None
+
+def sihd_ana_period(per, today=None):
+    today = today or datetime.date.today()
+    f = lambda d: d.strftime("%Y-%m-%d")
+    if per == "Hari ini":
+        return f(today), f(today)
+    if per == "7 hari":
+        return f(today - datetime.timedelta(days=6)), f(today)
+    if per == "30 hari":
+        return f(today - datetime.timedelta(days=29)), f(today)
+    if per == "Bulan ini":
+        return f(today.replace(day=1)), f(today)
+    return "0000-00-00", "9999-99-99"
+
+def _ana_bounds(d_from, d_to):
+    lo = datetime.datetime.min if str(d_from).startswith("0000") else (_ana_dt(d_from + " 00:00") or datetime.datetime.min)
+    hi = datetime.datetime.max if str(d_to).startswith("9999") else ((_ana_dt(d_to + " 00:00") or datetime.datetime.max) + datetime.timedelta(days=1))
+    return lo, hi
+
+EP_COLS = ["Episode_ID", "Site_ID", "Site_Name", "NOP", "Status", "Down_Sejak", "UP_Pada", "Durasi_Menit", "Penyebab", "Kondisi", "HD_PIC",
+           "RCA_Portal", "Tiket", "Info_Portal", "Down_Asli", "Zona_Portal", "Data_Portal_At"]
+
+def sihd_ana_episodes(td_df, d_from, d_to, now=None):
+    """Episode down yang beririsan dengan periode. Episode DOWN dihitung sampai 'sekarang' (masih berjalan)."""
+    now = now or datetime.datetime.now()
+    if td_df is None or td_df.empty:
+        return pd.DataFrame(columns=EP_COLS)
+    lo, hi = _ana_bounds(d_from, d_to)
+    rows = []
+    for _, r in td_df.iterrows():
+        stt = _clean_cell_str(r.get("Status")).upper()
+        if stt == "DUP":
+            continue
+        ds = _ana_dt(r.get("Down_Sejak")) or _ana_dt(r.get("First_Seen"))
+        if ds is None:
+            continue
+        if stt == "CLEAR":
+            end = _ana_dt(r.get("Cleared_At")) or _ana_dt(r.get("Last_Seen")) or now
+        else:
+            end = now
+        end = max(end, ds)
+        if end < lo or ds >= hi:
+            continue
+        rows.append({
+            "Episode_ID": _clean_cell_str(r.get("Episode_ID")), "Site_ID": _clean_cell_str(r.get("Site_ID")), "Site_Name": _clean_cell_str(r.get("Site_Name")),
+            "NOP": _clean_cell_str(r.get("NOP")), "Status": stt, "Down_Sejak": ds, "UP_Pada": end if stt == "CLEAR" else None,
+            "Durasi_Menit": round((end - ds).total_seconds() / 60.0, 1), "Penyebab": _clean_cell_str(r.get("Penyebab_HD")),
+            "Kondisi": _clean_cell_str(r.get("Kondisi_HD")), "HD_PIC": _clean_cell_str(r.get("HD_PIC")), "RCA_Portal": _clean_cell_str(r.get("RCA_Portal")),
+            "Tiket": _clean_cell_str(r.get("Tiket")), "Info_Portal": _clean_cell_str(r.get("Info_Portal")), "Down_Asli": _clean_cell_str(r.get("Down_Asli")),
+            "Zona_Portal": _clean_cell_str(r.get("Zona_Portal")), "Data_Portal_At": _clean_cell_str(r.get("Data_Portal_At")),
+        })
+    df = pd.DataFrame(rows, columns=EP_COLS)
+    return df.sort_values("Down_Sejak", ascending=False).reset_index(drop=True) if not df.empty else df
+
+VIS_COLS = ["ts", "Tanggal", "Jam", "PIC", "Site_ID", "Nama_Site", "NOP", "Status", "Km_Lurus", "Km_Jalan", "Penugasan", "Catatan"]
+
+def sihd_ana_visits(df_track, d_from, d_to):
+    """Kunjungan on-site tim (dispatch tidak batal & bukan standby) pada periode, urut waktu."""
+    if df_track is None or df_track.empty:
+        return pd.DataFrame(columns=VIS_COLS)
+    tgl = df_track["Tanggal_Event"].astype(str).str.strip()
+    sub = df_track[(tgl >= d_from) & (tgl <= d_to) & df_track["Tim_MBP"].apply(_sihd_is_tim)]
+    rows = []
+    for _, r in sub.iterrows():
+        gerak = _clean_cell_str(r.get("Status_Pergerakan"))
+        if _sihd_mv_group(gerak) in ("batal", "standby"):
+            continue
+        ts = _ana_dt(r.get("Timestamp")) or _ana_dt(_clean_cell_str(r.get("Tanggal_Event")) + " 00:00")
+        if ts is None:
+            continue
+        kl, kj = _ana_num(r.get("Jarak_Lurus_km")), _ana_num(r.get("Est_Jalan_km"))
+        if kj is None and kl is not None:
+            kj = round(kl * SIHD_ANA_ROAD_FACTOR, 1)
+        rows.append({"ts": ts, "Tanggal": ts.strftime("%Y-%m-%d"), "Jam": ts.strftime("%H:%M"), "PIC": _clean_cell_str(r.get("Tim_MBP")),
+                     "Site_ID": _clean_cell_str(r.get("Site_ID")), "Nama_Site": _clean_cell_str(r.get("Site_Name")), "NOP": _clean_cell_str(r.get("NOP")),
+                     "Status": _sihd_mv_label(gerak), "Km_Lurus": kl, "Km_Jalan": kj, "Penugasan": _clean_cell_str(r.get("Tipe_Penugasan")),
+                     "Catatan": _clean_cell_str(r.get("Remark_Real_Problem")) or _clean_cell_str(r.get("Keterangan"))})
+    df = pd.DataFrame(rows, columns=VIS_COLS)
+    return df.sort_values("ts").reset_index(drop=True) if not df.empty else df
+
+def sihd_ana_link(ep, vis, pre_min=30, post_h=3):
+    """Tambahkan ke episode: berapa kunjungan tim, siapa, dispatch pertama kapan, respon (menit dari down ke dispatch pertama)."""
+    out = ep.copy()
+    for c, d in (("Kunjungan", 0), ("PIC_Terlibat", ""), ("Dispatch_Pertama", None), ("Respon_Menit", None)):
+        out[c] = d
+    if out.empty or vis is None or vis.empty:
+        return out
+    by_sid = {sid: g for sid, g in vis.groupby("Site_ID")}
+    now = datetime.datetime.now()
+    for i, r in out.iterrows():
+        g = by_sid.get(r["Site_ID"])
+        if g is None:
+            continue
+        end = r["UP_Pada"] if _ana_ok_dt(r["UP_Pada"]) else now
+        m = g[(g["ts"] >= r["Down_Sejak"] - datetime.timedelta(minutes=pre_min)) & (g["ts"] <= end + datetime.timedelta(hours=post_h))]
+        if m.empty:
+            continue
+        out.at[i, "Kunjungan"] = len(m)
+        out.at[i, "PIC_Terlibat"] = ", ".join(dict.fromkeys(m["PIC"]))
+        first = m["ts"].min()
+        out.at[i, "Dispatch_Pertama"] = first
+        out.at[i, "Respon_Menit"] = round(max(0.0, (first - r["Down_Sejak"]).total_seconds() / 60.0), 1)
+    return out
+
+def sihd_ana_summary(ep_linked):
+    """Angka ringkas riwayat: jumlah episode, MTTR (jam), median respon (menit), % didatangi, % di-remark."""
+    n = len(ep_linked)
+    if n == 0:
+        return {"n": 0, "n_active": 0, "mttr_h": None, "resp_med": None, "pct_visit": None, "pct_remark": None, "n_sites": 0, "n_repeat": 0}
+    cl = ep_linked[ep_linked["Status"] == "CLEAR"]
+    resp = ep_linked["Respon_Menit"].dropna().astype(float)
+    cnt = ep_linked.groupby("Site_ID").size()
+    return {"n": n, "n_active": int((ep_linked["Status"] == "DOWN").sum()),
+            "mttr_h": round(float(cl["Durasi_Menit"].astype(float).mean()) / 60.0, 1) if len(cl) else None,
+            "resp_med": round(float(resp.median()), 0) if len(resp) else None,
+            "pct_visit": round(100.0 * float((ep_linked["Kunjungan"].astype(int) > 0).mean()), 0),
+            "pct_remark": round(100.0 * float(((ep_linked["Penyebab"] != "") | (ep_linked["Kondisi"] != "")).mean()), 0),
+            "n_sites": int(ep_linked["Site_ID"].nunique()), "n_repeat": int((cnt >= 2).sum())}
+
+def sihd_ana_fmt_min(m):
+    try:
+        m = int(round(float(m)))
+    except Exception:
+        return "-"
+    d, rem = divmod(m, 1440)
+    h, mm = divmod(rem, 60)
+    return f"{d}h {h:02d}j {mm:02d}m" if d else (f"{h}j {mm:02d}m" if h else f"{mm}m")
+
+def sihd_ana_repeat_sites(ep_linked, min_n=2):
+    """Site langganan down: berapa kali down pada periode, total & rata-rata durasi, penyebab yang paling sering."""
+    if ep_linked.empty:
+        return pd.DataFrame(columns=["Site_ID", "Nama_Site", "NOP", "Berapa_kali_down", "Total_durasi", "Rata2_durasi", "Penyebab_tersering"])
+    rows = []
+    for sid, g in ep_linked.groupby("Site_ID"):
+        if len(g) < min_n:
+            continue
+        pen = [x for x in g["Penyebab"] if x]
+        rows.append({"Site_ID": sid, "Nama_Site": g["Site_Name"].iloc[0], "NOP": g["NOP"].iloc[0], "Berapa_kali_down": len(g),
+                     "Total_durasi": sihd_ana_fmt_min(g["Durasi_Menit"].astype(float).sum()), "Rata2_durasi": sihd_ana_fmt_min(g["Durasi_Menit"].astype(float).mean()),
+                     "Penyebab_tersering": pd.Series(pen).mode().iloc[0] if pen else "-"})
+    df = pd.DataFrame(rows, columns=["Site_ID", "Nama_Site", "NOP", "Berapa_kali_down", "Total_durasi", "Rata2_durasi", "Penyebab_tersering"])
+    return df.sort_values("Berapa_kali_down", ascending=False).reset_index(drop=True) if not df.empty else df
+
+def _ana_route(g):
+    """Rute ringkas: kunjungan beruntun ke site yang sama digabung (jam pertama, ×N)."""
+    parts, last, n = [], None, 0
+    for _, v in g.iterrows():
+        sid = v["Site_ID"]
+        if sid == last:
+            n += 1
+            parts[-1] = f"{parts[-1].split(' ×')[0]} ×{n}"
+        else:
+            parts.append(f"{v['Jam']} {sid}"); last, n = sid, 1
+    return " ➔ ".join(parts)
+
+# ---------------- pergerakan tim ----------------
+def sihd_ana_team_moves(vis, ep):
+    """Per tanggal & PIC: rute berurutan (jam site ➔ site), jumlah kunjungan/site, km tempuh (perkiraan), berapa kunjungan ke site yang sedang down."""
+    cols = ["Tanggal", "PIC", "Rute", "Kunjungan", "Site_berbeda", "Km_perkiraan", "Ke_site_down", "Pertama", "Terakhir"]
+    if vis is None or vis.empty:
+        return pd.DataFrame(columns=cols)
+    down_by_sid = {}
+    if ep is not None and not ep.empty:
+        for _, r in ep.iterrows():
+            end = r["UP_Pada"] if _ana_ok_dt(r["UP_Pada"]) else datetime.datetime(2999, 1, 1)
+            down_by_sid.setdefault(r["Site_ID"], []).append((r["Down_Sejak"], end))
+    rows = []
+    for (tgl, pic), g in vis.groupby(["Tanggal", "PIC"]):
+        g = g.sort_values("ts")
+        n_down = 0
+        for _, v in g.iterrows():
+            if any(a - datetime.timedelta(minutes=30) <= v["ts"] <= b + datetime.timedelta(hours=3) for a, b in down_by_sid.get(v["Site_ID"], [])):
+                n_down += 1
+        km = g["Km_Jalan"].dropna().astype(float).sum()
+        rows.append({"Tanggal": tgl, "PIC": pic, "Rute": _ana_route(g), "Kunjungan": len(g),
+                     "Site_berbeda": int(g["Site_ID"].nunique()), "Km_perkiraan": round(float(km), 1), "Ke_site_down": n_down,
+                     "Pertama": g["Jam"].iloc[0], "Terakhir": g["Jam"].iloc[-1]})
+    df = pd.DataFrame(rows, columns=cols)
+    return df.sort_values(["Tanggal", "PIC"], ascending=[False, True]).reset_index(drop=True)
+
+def sihd_ana_pic_summary(vis, moves, ep_linked=None):
+    """Per PIC: total kunjungan, hari aktif, site berbeda, km, % ke site down, respon rata-rata (menit) pada episode yang ia datangi pertama."""
+    cols = ["PIC", "Kunjungan", "Hari_aktif", "Site_berbeda", "Km_perkiraan", "Ke_site_down", "Pct_ke_site_down", "Respon_rata2_menit"]
+    if vis is None or vis.empty:
+        return pd.DataFrame(columns=cols)
+    resp_by_pic = {}
+    if ep_linked is not None and not ep_linked.empty:
+        for _, r in ep_linked.iterrows():
+            if r["PIC_Terlibat"] and r["Respon_Menit"] is not None and not pd.isna(r["Respon_Menit"]):
+                first_pic = r["PIC_Terlibat"].split(",")[0].strip()
+                resp_by_pic.setdefault(first_pic, []).append(float(r["Respon_Menit"]))
+    rows = []
+    for pic, g in vis.groupby("PIC"):
+        mv = moves[moves["PIC"] == pic] if moves is not None and not moves.empty else pd.DataFrame(columns=cols)
+        n_down = int(mv["Ke_site_down"].sum()) if len(mv) else 0
+        rs = resp_by_pic.get(pic, [])
+        rows.append({"PIC": pic, "Kunjungan": len(g), "Hari_aktif": int(g["Tanggal"].nunique()), "Site_berbeda": int(g["Site_ID"].nunique()),
+                     "Km_perkiraan": round(float(g["Km_Jalan"].dropna().astype(float).sum()), 1), "Ke_site_down": n_down,
+                     "Pct_ke_site_down": round(100.0 * n_down / len(g), 0), "Respon_rata2_menit": round(sum(rs) / len(rs), 0) if rs else None})
+    return pd.DataFrame(rows, columns=cols).sort_values("Kunjungan", ascending=False).reset_index(drop=True)
+
+# ---------------- analisa backup MBP ----------------
+_ANA_CAUSE_TABLE = {"PLN Padam": "Daya", "Power / Baterai / Rectifier": "Daya", "Solar Cell / SPS": "Daya", "Transmisi / FO Putus": "Transmisi",
+                    "Hardware / RBS / Inverter": "Perangkat", "Akses / Izin Warga / Banjir / Cuaca": "Akses", "Vandalisme / Pencurian": "Vandal",
+                    "Menunggu Sinkron (Sebenarnya UP)": "Sinkron"}
+_ANA_KW = (("Daya", ("pln", "listrik", "power", "batt", "baterai", "rectifier", "genset", "mains", "padam", "ac fail", "acfail", "ac_fail", "solar", "sps", "dc low", "low volt")),
+           ("Transmisi", ("transmisi", "fiber", " fo ", "fo putus", "backhaul", "microwave", " mw ", "link down", "link putus", "kabel putus", "unreachable")),
+           ("Perangkat", ("rbs", "bbu", "rru", "antena", "hardware", "inverter", "modul", "board", "perangkat")),
+           ("Vandal", ("curi", "maling", "vandal", "hilang")),
+           ("Akses", ("banjir", "akses", "izin", "warga", "cuaca", "longsor", "jalan putus")))
+
+def sihd_ana_cause_cat(penyebab="", rca="", info="", kondisi=""):
+    """(kategori, dasar, site_induk). kategori: Daya|Transmisi|Perangkat|Akses|Vandal|Dampak|Sinkron|Belum. dasar: HD | HD (catatan) | Portal (dugaan)."""
+    pen = _clean_cell_str(penyebab).strip()
+    if pen in _ANA_CAUSE_TABLE:
+        return _ANA_CAUSE_TABLE[pen], "HD", ""
+    m = re.search(r"terdampak oleh\s+([A-Za-z]{3}\d{3})", _clean_cell_str(info), flags=re.I)
+    if m:
+        return "Dampak", "Portal", m.group(1).upper()
+
+    def _guess(txt):
+        t = " " + _clean_cell_str(txt).lower() + " "
+        for cat, kws in _ANA_KW:
+            if any(k in t for k in kws):
+                return cat
+        return ""
+    g = _guess(kondisi)
+    if g:
+        return g, "HD (catatan)", ""
+    g = _guess(" ".join([_clean_cell_str(rca), _clean_cell_str(info)]))
+    if g:
+        return g, "Portal (dugaan)", ""
+    return "Belum", "-", ""
+
+def _ana_busy_map(df_track, today_str):
+    """PIC (UPPER) ➔ (site, status) bila status terakhir hari ini masih bertugas (OTW/On site/Refuel/Pindah)."""
+    out = {}
+    if df_track is None or df_track.empty:
+        return out
+    d = df_track[(df_track["Tanggal_Event"].astype(str).str.strip() == today_str) & df_track["Tim_MBP"].apply(_sihd_is_tim)]
+    for pic, g in d.groupby(d["Tim_MBP"].astype(str).str.strip().str.upper()):
+        last = g.sort_values(["Timestamp", "Updated_At"]).iloc[-1]
+        gerak = _clean_cell_str(last.get("Status_Pergerakan"))
+        if _sihd_mv_group(gerak) == "active":
+            out[pic] = (_clean_cell_str(last.get("Site_ID")), _sihd_mv_label(gerak))
+    return out
+
+def sihd_ana_pic_positions(mbp_df, df_track, today_str, info_map):
+    """Posisi saat ini tiap MBP/CME (Homebase atau site terakhir hari ini) + sibuk/tersedia."""
+    out = []
+    if mbp_df is None or len(mbp_df) == 0:
+        return out
+    busy = _ana_busy_map(df_track, today_str)
+    for _, r in mbp_df.iterrows():
+        nm = str(r.get("Nama", "")).strip()
+        if not nm:
+            continue
+        try:
+            orig = sihd_get_pic_current_origin(df_track, nm, today_str, info_map or {})
+        except Exception:
+            orig = {"lat": None, "lon": None, "tipe_asal": "HOMEBASE", "asal_lbl": "Homebase"}
+        lt = orig["lat"] if orig.get("lat") is not None else r.get("Lat")
+        ln = orig["lon"] if orig.get("lon") is not None else r.get("Lon")
+        try:
+            lt, ln = float(lt), float(ln)
+        except Exception:
+            continue
+        if pd.isna(lt) or pd.isna(ln):
+            continue
+        b = busy.get(nm.upper())
+        out.append({"nama": nm, "role": str(r.get("Role", "MBP")), "nop": str(r.get("NOP", "")), "lat": lt, "lon": ln, "asal": orig.get("asal_lbl", ""),
+                    "busy": b is not None, "busy_ket": (f"{b[1]} {b[0]}" if b else "")})
+    return out
+
+def sihd_ana_nearest(lat, lon, positions):
+    """(terdekat yang tersedia, terdekat siapa pun) — masing-masing dict atau None."""
+    cands = []
+    for p in positions:
+        d = haversine_km(p["lat"], p["lon"], lat, lon)
+        if d is None:
+            continue
+        kj = round(d * SIHD_ANA_ROAD_FACTOR, 1)
+        cands.append(dict(p, km_lurus=round(d, 1), km_jalan=kj, eta=int(round(kj / SIHD_ANA_SPEED_KMH * 60.0))))
+    cands.sort(key=lambda x: x["km_lurus"])
+    avail = [c for c in cands if not c["busy"]]
+    return (avail[0] if avail else None), (cands[0] if cands else None)
+
+def sihd_ana_verdict(cat, parent, nearest_avail, nearest_any, max_km, pic_on_site, has_coord):
+    """(kode, label, alasan). Aturan transparan — tidak ada 'tebakan' di luar penyebab yang diisi HD / terbaca dari portal."""
+    near_txt = ""
+    if nearest_avail:
+        near_txt = f"{nearest_avail['nama']} ±{nearest_avail['km_jalan']:.0f} km (≈{nearest_avail['eta']} mnt)"
+    if cat == "Sinkron":
+        return "sinkron", "⏳ Kemungkinan sudah UP", "HD menandai 'Menunggu Sinkron' — cek ulang portal/SWFM sebelum dispatch."
+    if cat == "Dampak":
+        return "tidak", "❌ Tidak (dampak site induk)", f"Site ini terdampak oleh {parent or 'site induk'} — pulihkan site induk dulu; MBP di sini tidak menyelesaikan akar masalah."
+    if cat in ("Transmisi", "Perangkat"):
+        nm = "transmisi/FO" if cat == "Transmisi" else "perangkat/hardware"
+        return "tidak", "❌ Tidak bisa dengan MBP", f"Gangguan {nm} — suplai daya MBP tidak memulihkan; perlu tim {nm}."
+    if cat == "Akses":
+        return "akses", "🟡 Bergantung akses", "Kendala akses/izin/cuaca — MBP bisa menyuplai daya setelah akses terbuka."
+    if cat == "Vandal":
+        return "sementara", "🟡 Sementara saja", "MBP dapat menyuplai daya sementara; perlu tindak lanjut keamanan & penggantian perangkat/baterai yang hilang."
+    if cat == "Daya":
+        if pic_on_site:
+            return "ditangani", "🚐 Sudah ditangani", f"PIC {pic_on_site} sudah dispatch ke site ini hari ini."
+        if not has_coord:
+            return "ok_nocoord", "✅ Bisa di-backup (lokasi site belum ada)", "Gangguan daya — MBP efektif, tetapi koordinat site tidak ada di master sehingga jarak tak bisa dihitung."
+        if nearest_avail is None:
+            return "sibuk", "🟡 Bisa, tetapi MBP tak tersedia", "Gangguan daya — semua MBP/CME sedang bertugas atau tanpa posisi" + (f" (terdekat: {nearest_any['nama']} · {nearest_any['busy_ket']})." if nearest_any and nearest_any.get("busy_ket") else ".")
+        if nearest_avail["km_jalan"] <= max_km:
+            return "ok", "✅ Bisa di-backup MBP", f"Gangguan daya — MBP terdekat yang tersedia: {near_txt}."
+        return "jauh", "🟡 Bisa, tetapi jauh", f"Gangguan daya — MBP terdekat {near_txt}, melebihi batas {max_km:.0f} km."
+    return "belum", "❔ Belum bisa dinilai", "Penyebab belum diisi HD — isi 'Down karena' di tab Site Terdampak" + (f" (MBP terdekat: {near_txt})." if near_txt else ".")
+
+BK_COLS = ["Site_ID", "Nama_Site", "NOP", "Down_Sejak", "Lama_Down_Menit", "Penyebab", "Dasar", "Kategori", "Verdict_Kode", "Bisa_Di_Backup", "Alasan",
+           "MBP_Terdekat", "Jarak_Jalan_km", "ETA_Menit", "PIC_On_Site_Hari_Ini", "Saran_Aksi"]
+
+def sihd_ana_backup_table(act_df, site_master, positions, pic_map, max_km=120.0, now=None):
+    """Analisa tiap site terdampak aktif: bisa di-backup MBP atau tidak, MBP terdekat, jarak/ETA, dan saran aksi."""
+    now = now or datetime.datetime.now()
+    rows = []
+    for _, r in (act_df.iterrows() if isinstance(act_df, pd.DataFrame) else []):
+        sid = _clean_cell_str(r.get("Site_ID"))
+        cat, dasar, parent = sihd_ana_cause_cat(r.get("Penyebab_HD"), r.get("RCA_Portal"), r.get("Info_Portal"), r.get("Kondisi_HD"))
+        sm = (site_master or {}).get(sid, {})
+        lat, lon = sm.get("Lat"), sm.get("Lon")
+        has_coord = lat is not None and lon is not None and not (isinstance(lat, float) and pd.isna(lat))
+        na, nany = (sihd_ana_nearest(float(lat), float(lon), positions) if has_coord else (None, None))
+        pic_on = (pic_map or {}).get(sid, "")
+        code, label, why = sihd_ana_verdict(cat, parent, na, nany, max_km, pic_on, has_coord)
+        ds = _ana_dt(r.get("Down_Sejak"))
+        lama = round((now - ds).total_seconds() / 60.0, 0) if ds else None
+        if code == "ok":
+            aksi = f"Dispatch sekarang: {na['nama']}"
+        elif code == "ok_nocoord":
+            aksi = "Lengkapi koordinat site di master, lalu dispatch MBP terdekat"
+        elif code in ("jauh", "sibuk"):
+            aksi = "Koordinasi MBP NOP lain / tunggu MBP selesai tugas"
+        elif code == "ditangani":
+            aksi = f"Pantau {pic_on}"
+        elif code == "tidak":
+            aksi = "Eskalasi ke tim transmisi/perangkat" if cat != "Dampak" else f"Prioritaskan site induk {parent}"
+        elif code == "sinkron":
+            aksi = "Verifikasi portal/SWFM"
+        elif code in ("akses", "sementara"):
+            aksi = "Koordinasi akses/keamanan, siapkan MBP"
+        else:
+            aksi = "HD: isi penyebab"
+        rows.append({"Site_ID": sid, "Nama_Site": _clean_cell_str(r.get("Site_Name")), "NOP": _clean_cell_str(r.get("NOP")), "Down_Sejak": ds,
+                     "Lama_Down_Menit": lama, "Penyebab": _clean_cell_str(r.get("Penyebab_HD")) or "(belum diisi)", "Dasar": dasar, "Kategori": cat,
+                     "Verdict_Kode": code, "Bisa_Di_Backup": label, "Alasan": why, "MBP_Terdekat": na["nama"] if na else "",
+                     "Jarak_Jalan_km": na["km_jalan"] if na else None, "ETA_Menit": na["eta"] if na else None, "PIC_On_Site_Hari_Ini": pic_on, "Saran_Aksi": aksi})
+    df = pd.DataFrame(rows, columns=BK_COLS)
+    prio = {"ok": 0, "ok_nocoord": 1, "sibuk": 2, "jauh": 3, "akses": 4, "sementara": 5, "belum": 6, "ditangani": 7, "tidak": 8, "sinkron": 9}
+    if not df.empty:
+        df["_p"] = df["Verdict_Kode"].map(prio).fillna(9)
+        df = df.sort_values(["_p", "Lama_Down_Menit"], ascending=[True, False]).drop(columns="_p").reset_index(drop=True)
+    return df
+
+def sihd_ana_backup_counts(bk):
+    c = bk["Verdict_Kode"].value_counts().to_dict() if len(bk) else {}
+    g = lambda *ks: int(sum(c.get(k, 0) for k in ks))
+    return {"total": len(bk), "ok": g("ok", "ok_nocoord"), "perlu": g("jauh", "sibuk", "akses", "sementara"), "tidak": g("tidak"),
+            "belum": g("belum", "sinkron"), "ditangani": g("ditangani")}
+
+# ---------------- Excel ----------------
+_ILLEGAL_XL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+def sihd_ana_build_xlsx(summary_rows, sheets, title="Laporan SiHD"):
+    """Buat laporan Excel rapi (judul, header berwarna, filter, freeze, lebar kolom). sheets: {nama: DataFrame}. Return bytes."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    hdr_fill, hdr_font = PatternFill("solid", fgColor="1E3A8A"), Font(bold=True, color="FFFFFF")
+    thin = Side(style="thin", color="D1D5DB")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    ws = wb.active
+    ws.title = "Ringkasan"
+    ws["A1"] = title
+    ws["A1"].font = Font(bold=True, size=16, color="1E3A8A")
+    r0 = 3
+    for lbl, val in summary_rows:
+        ws.cell(row=r0, column=1, value=_ILLEGAL_XL.sub("", str(lbl))).font = Font(bold=True)
+        v = val if isinstance(val, (int, float)) and not isinstance(val, bool) else _ILLEGAL_XL.sub("", str(val))
+        ws.cell(row=r0, column=2, value=v).alignment = Alignment(horizontal="left", wrap_text=True)
+        r0 += 1
+    ws.column_dimensions["A"].width = 38
+    ws.column_dimensions["B"].width = 70
+
+    def _cell(v):
+        if v is None:
+            return None
+        if isinstance(v, pd.Timestamp):
+            return None if pd.isna(v) else v.to_pydatetime()
+        if hasattr(v, "item") and not isinstance(v, (str, bytes)):
+            try:
+                v = v.item()
+            except Exception:
+                pass
+        if isinstance(v, float) and pd.isna(v):
+            return None
+        if isinstance(v, str):
+            return _ILLEGAL_XL.sub("", v)
+        if isinstance(v, bool):
+            return "Ya" if v else "Tidak"
+        return v
+
+    for name, df in sheets.items():
+        w = wb.create_sheet(re.sub(r"[\[\]\*\?/\\:]", "-", name)[:31])
+        cols = list(df.columns)
+        for j, c in enumerate(cols, start=1):
+            cell = w.cell(row=1, column=j, value=str(c).replace("_", " "))
+            cell.fill, cell.font, cell.border = hdr_fill, hdr_font, border
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        widths = [len(str(c)) + 2 for c in cols]
+        for i, row in enumerate(df.itertuples(index=False), start=2):
+            for j, v in enumerate(row, start=1):
+                cv = _cell(v)
+                cell = w.cell(row=i, column=j, value=cv)
+                cell.border = border
+                if isinstance(cv, datetime.datetime):
+                    cell.number_format = "yyyy-mm-dd hh:mm"
+                    widths[j - 1] = max(widths[j - 1], 17)
+                else:
+                    widths[j - 1] = max(widths[j - 1], min(len(str(cv)) if cv is not None else 0, 60) + 2)
+        for j, wd in enumerate(widths, start=1):
+            w.column_dimensions[get_column_letter(j)].width = min(max(wd, 8), 62)
+        w.freeze_panes = "A2"
+        w.row_dimensions[1].height = 30
+        if len(df) and cols:
+            w.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(df) + 1}"
+    bio = BytesIO()
+    wb.save(bio)
+    return bio.getvalue()
+
+# =========================================================================
+# 🧩 UI tambahan: pengaturan sinkron · upload Excel/JSON · tab 📈 Riwayat & Analisa · laporan Excel
+# =========================================================================
+def _sihd_settings_ui():
+    ss = st.session_state
+    sh = _sihd_td_shared()
+    src_opts = list(SIHD_SRC_CHOICES)
+    cur_src = next((k for k, v in SIHD_SRC_CHOICES.items() if v == sh.get("src", SIHD_SRC_DEFAULT)), src_opts[0])
+    st.selectbox("Sumber data site down", src_opts, index=src_opts.index(cur_src), key="sihd_td_set_src",
+                 help="SiteDown (Vercel /api/noc-data) = sumber utama seperti di aplikasi siplaning: jam down akurat (WIB). ENOM data.json = info unit MBP + cadangan bila SiteDown gagal.")
+    st.text_input("Alamat API SiteDown (Vercel)", value=sh.get("vc_url") or SIHD_VC_URL_DEFAULT, key="sihd_td_set_vc")
+    o1, o2 = st.columns(2)
+    o1.checkbox("Tambahkan info unit MBP dari ENOM (backup / on the way) ke tiap site", value=bool(sh.get("ovl", True)), key="sihd_td_set_ovl")
+    o2.checkbox("Sertakan 'Potential Down' sebagai terdampak", value=bool(sh.get("pot", False)), key="sihd_td_set_pot")
+    st.checkbox("Pulihkan otomatis kejadian down yang terlewat (dari riwayat SiteDown, mis. saat aplikasi tertidur)", value=bool(sh.get("bf", True)), key="sihd_td_set_bf")
+    s1, s2 = st.columns(2)
+    s1.text_input("Alamat portal ENOM", value=SIHD_ENOM_URL_DEFAULT, key="sihd_td_set_base")
+    s2.text_input("Endpoint data ENOM", value=SIHD_ENOM_EP_DEFAULT, key="sihd_td_set_ep")
+    s3, s4 = st.columns(2)
+    s3.text_input("User", value="", key="sihd_td_set_user", placeholder="kosongkan = pakai user tersimpan")
+    s4.text_input("Password", value="", type="password", key="sihd_td_set_pass", placeholder="kosongkan = pakai password tersimpan")
+    st.markdown("**🔁 Sinkron otomatis (berjalan di latar belakang, walau tidak ada yang membuka halaman)**")
+    c1, c2, c3 = st.columns([1, 1.4, 1.6])
+    c1.toggle("Aktif", value=bool(sh.get("enabled", True)), key="sihd_set_enabled")
+    cur_min = min(SIHD_SYNC_MIN_CHOICES, key=lambda x: abs(x - int(round(int(sh.get("interval", 300)) / 60))))
+    c2.select_slider("Jeda tarik (menit)", options=SIHD_SYNC_MIN_CHOICES, value=cur_min, key="sihd_set_min")
+    tz_opts = list(SIHD_TZ_CHOICES)
+    cur_tz = next((k for k, v in SIHD_TZ_CHOICES.items() if v == sh.get("tz_mode", "auto")), tz_opts[0])
+    c3.selectbox("Zona waktu jam ENOM (cadangan)", tz_opts, index=tz_opts.index(cur_tz), key="sihd_td_set_tz",
+                 help="Hanya untuk sumber cadangan ENOM. SiteDown sudah WIB. Otomatis = dideteksi dari Occur Time + Aging dibanding waktu nyata data dibuat.")
+    st.checkbox("Tetap tarik walau sertifikat SSL portal bermasalah (disarankan agar tarikan tidak putus)", value=bool(sh.get("ssl_fb", True)), key="sihd_td_set_sslfb")
+    st.button("💾 Simpan pengaturan sinkron", key="btn_sihd_set_save", on_click=sihd_settings_save)
+    st.caption("Pengaturan tersimpan di sheet `SiHD_Config` (bertahan setelah restart). Simpan `ENOM_USER` & `ENOM_PASS` di `st.secrets` agar kredensial tidak tertulis di kode.")
+
+def _sihd_td_upload_ui(site_master_all, hd, kp="td"):
+    """Upload file hasil unduhan portal (Excel .xls/.xlsx, .csv, data.json) ➔ pratinjau ➔ simpan ke Google Sheets."""
+    ss = st.session_state
+    up = st.file_uploader("Upload `.xls` / `.xlsx` / `.csv` / `data.json` dari portal", type=["json", "xls", "xlsx", "csv", "xml"], key=f"sihd_{kp}_up", label_visibility="collapsed")
+    full = st.checkbox("File ini daftar LENGKAP site down saat ini (site yang tidak ada di file ➔ ditandai UP)", value=False, key=f"sihd_{kp}_up_full")
+    if up is None:
+        st.caption("Jam di file dianggap diunduh baru saja; zona waktu portal dikoreksi ke WIB seperti tarikan otomatis.")
+        return
+    ck = (up.name, getattr(up, "size", 0))
+    cache = ss.get(f"sihd_{kp}_up_cache")
+    if cache and cache[0] == ck:
+        norm = cache[1]
+    else:
+        try:
+            fn = up.name.lower()
+            if fn.endswith(".json"):
+                recs, _ = _sihd_find_best_records_in_json(json.loads(up.getvalue().decode("utf-8-sig", errors="ignore")))
+            elif fn.endswith(".csv"):
+                recs = pd.read_csv(up).to_dict(orient="records")
+            else:
+                recs = parse_excel_smart_header(up, sheet_name=0, target_keywords=("site id", "site_id", "siteid", "site")).to_dict(orient="records")
+            norm = sihd_td_normalize(recs or [], site_master_all, tz_mode=_sihd_td_shared().get("tz_mode", "auto"), ref_now=datetime.datetime.now(), ref_exact=False)
+        except Exception as e_up:
+            st.error(f"Gagal membaca file: {e_up}")
+            return
+        ss[f"sihd_{kp}_up_cache"] = (ck, norm)
+    if norm.empty:
+        st.warning("Tidak ada data site down terbaca dari file ini (kolom Site ID tidak ditemukan?).")
+        return
+    cal = (getattr(norm, "attrs", None) or {}).get("calib") or {}
+    st.caption(f"Terbaca **{len(norm)} site** dari `{up.name}` · jam portal: {cal.get('label', 'WIB')}")
+    st.dataframe(norm[["Site_ID", "Site_Name", "NOP", "Down_Asli", "Down_Sejak"]].rename(columns={"Down_Asli": "Jam mentah file", "Down_Sejak": "Down sejak (WIB)"}).head(10),
+                 hide_index=True, use_container_width=True)
+    if st.button("💾 Simpan ke Google Sheets", key=f"btn_sihd_{kp}_up_save", type="primary"):
+        res = sihd_td_apply(norm, {"hash": "", "meta": {}, "tried": [f"upload {up.name}"], "message": "upload manual"}, hd=hd, sumber="Upload", allow_clear=bool(full))
+        ss["sihd_td_last"] = res
+        if res["ok"]:
+            sh = _sihd_td_shared()
+            sh["ver"], sh["chg"] = sh.get("ver", 0) + 1, sh.get("chg", 0) + 1
+            sh["chg_msg"], sh["chg_at"] = f"upload {up.name}", res["ts"][11:16]
+            ss["_sihd_full_rerun"] = True
+        ss["sihd_td_flash"] = (res["level"], res["message"])
+        st.rerun()
+
+# ---------------- laporan Excel ----------------
+def sihd_ana_build_report(td_df, df_track, df_mbp_master, mbp_info_map, site_master_all, per="7 hari", max_km=120.0, pl_df=None):
+    """Laporan Excel lengkap. Return (bytes, nama_file, ringkasan_dict)."""
+    now = datetime.datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    d_from, d_to = sihd_ana_period(per, now.date())
+    wide_from = "0000-00-00" if d_from.startswith("0000") else (_ana_dt(d_from + " 00:00") - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    wide_to = "9999-99-99" if d_to.startswith("9999") else (_ana_dt(d_to + " 00:00") + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    vis_w = sihd_ana_visits(df_track, wide_from, wide_to)
+    ep = sihd_ana_episodes(td_df, d_from, d_to, now)
+    epl = sihd_ana_link(ep, vis_w)
+    vis = sihd_ana_visits(df_track, d_from, d_to)
+    moves = sihd_ana_team_moves(vis, ep)
+    pics = sihd_ana_pic_summary(vis, moves, epl)
+    act = sihd_td_active_df(td_df)
+    positions = sihd_ana_pic_positions(df_mbp_master, df_track, today_str, mbp_info_map)
+    bk = sihd_ana_backup_table(act, site_master_all, positions, _sihd_td_pic_map(df_track, today_str), max_km, now)
+    rep = sihd_ana_repeat_sites(epl)
+    sm = sihd_ana_summary(epl)
+    bc = sihd_ana_backup_counts(bk)
+    sh = _sihd_td_shared()
+    lr = sh.get("last_ok_res") or {}
+    cal = lr.get("calib") or {}
+    summary = [
+        ("Dibuat (WIB)", now.strftime("%Y-%m-%d %H:%M:%S")), ("Periode", f"{per}" + ("" if d_from.startswith("0000") else f" ({d_from} s/d {d_to})")),
+        ("Sinkron ENOM terakhir", datetime.datetime.fromtimestamp(sh["last_ok"]).strftime("%Y-%m-%d %H:%M:%S") if sh.get("last_ok") else "-"),
+        ("Jeda sinkron otomatis (menit)", int(sh.get("interval", 300)) // 60), ("Data portal dibuat (WIB)", lr.get("portal_at") or "-"), ("Zona jam portal", cal.get("label", "-")),
+        ("", ""), ("Site terdampak AKTIF sekarang", len(act)), ("   ✅ Bisa di-backup MBP", bc["ok"]), ("   🟡 Perlu koordinasi (jauh/akses/sementara)", bc["perlu"]),
+        ("   ❌ Tidak bisa dengan MBP", bc["tidak"]), ("   ❔ Belum dinilai / kemungkinan UP", bc["belum"]), ("   🚐 Sudah ditangani", bc["ditangani"]),
+        ("", ""), ("Episode down pada periode", sm["n"]), ("Site berbeda", sm["n_sites"]), ("Site langganan down (≥2×)", sm["n_repeat"]),
+        ("Rata-rata durasi down (jam, sudah UP)", sm["mttr_h"] if sm["mttr_h"] is not None else "-"), ("Median respon dispatch (menit)", sm["resp_med"] if sm["resp_med"] is not None else "-"),
+        ("% episode didatangi tim", sm["pct_visit"] if sm["pct_visit"] is not None else "-"), ("% episode sudah di-remark HD", sm["pct_remark"] if sm["pct_remark"] is not None else "-"),
+        ("", ""), ("Total kunjungan tim", len(vis)), ("PIC bergerak", int(vis["PIC"].nunique()) if len(vis) else 0),
+        ("Total km tempuh (perkiraan)", round(float(vis["Km_Jalan"].dropna().astype(float).sum()), 1) if len(vis) else 0),
+        ("", ""), ("Catatan", "Semua jam = WIB. Jarak jalan = garis lurus × 1.35; ETA = 40 km/jam (perkiraan). Analisa backup mengikuti penyebab yang diisi HD / terbaca dari portal."),
+    ]
+    sheets = {}
+    bk_x = bk.drop(columns=["Verdict_Kode"]) if len(bk) else bk
+    sheets["Terdampak Aktif + Analisa"] = bk_x
+    if len(epl):
+        h = epl.copy()
+        h["Durasi"] = h["Durasi_Menit"].apply(sihd_ana_fmt_min)
+        h["Respon"] = h["Respon_Menit"].apply(lambda x: sihd_ana_fmt_min(x) if x is not None and not pd.isna(x) else "")
+        sheets["Riwayat Down"] = h[["Site_ID", "Site_Name", "NOP", "Status", "Down_Sejak", "UP_Pada", "Durasi", "Durasi_Menit", "Penyebab", "Kondisi", "HD_PIC", "RCA_Portal", "Tiket",
+                                    "Kunjungan", "PIC_Terlibat", "Dispatch_Pertama", "Respon", "Respon_Menit", "Down_Asli", "Zona_Portal", "Data_Portal_At", "Episode_ID"]]
+    else:
+        sheets["Riwayat Down"] = pd.DataFrame(columns=["Site_ID", "Site_Name", "NOP", "Status", "Down_Sejak", "UP_Pada", "Durasi", "Penyebab", "Kondisi"])
+    sheets["Pergerakan Tim (per hari)"] = moves
+    sheets["Rekap PIC"] = pics
+    sheets["Kunjungan (detail)"] = vis.drop(columns=["ts"]) if len(vis) else vis
+    sheets["Site Langganan Down"] = rep
+    if pl_df is not None and len(pl_df):
+        sheets["Log Tarikan"] = pl_df.tail(500).iloc[::-1].reset_index(drop=True)
+    data = sihd_ana_build_xlsx(summary, sheets, title="Laporan SiHD — Site Terdampak, Pergerakan Tim & Analisa Backup")
+    return data, f"SiHD_Laporan_{per.replace(' ', '_')}_{now.strftime('%Y%m%d_%H%M')}.xlsx", {"summary": sm, "backup": bc, "n_vis": len(vis)}
+
+# ---------------- tab Riwayat & Analisa ----------------
+def _ana_tiles(items):
+    st.markdown(_sihd_tiles_html(items), unsafe_allow_html=True)
+
+def _ana_sec_backup(df_track, df_mbp_master, mbp_info_map, site_master_all, td_df, today_str):
+    ss = st.session_state
+    act = sihd_td_active_df(td_df)
+    if act.empty:
+        st.info("✅ Tidak ada site terdampak aktif untuk dianalisa.")
+        return
+    with st.expander("⚙️ Aturan analisa (klik untuk lihat / ubah)", expanded=False):
+        max_km = st.slider("Batas jarak jalan MBP dianggap wajar (km)", min_value=20, max_value=400, value=120, step=10, key="sihd_ana_maxkm")
+        st.markdown("- **✅ Bisa di-backup MBP**: penyebab gangguan **daya** (PLN padam / baterai / rectifier / solar) dan ada MBP/CME **tersedia** dalam batas jarak.\n"
+                    "- **🟡 Perlu koordinasi**: daya tetapi MBP jauh/semua sibuk, atau kendala akses/keamanan (MBP baru efektif setelah itu teratasi).\n"
+                    "- **❌ Tidak bisa dengan MBP**: gangguan transmisi/FO, perangkat/hardware, atau site hanya **terdampak** site induk (tangani induk dulu).\n"
+                    "- **❔ Belum dinilai**: HD belum mengisi *Down karena* ➔ isi di tab Site Terdampak. **⏳** = HD menandai 'Menunggu Sinkron'.\n"
+                    "- Posisi MBP = homebase, atau site terakhir yang dikunjungi hari ini. Jarak jalan = garis lurus × 1.35, ETA ≈ 40 km/jam (perkiraan).")
+    max_km = float(ss.get("sihd_ana_maxkm", 120))
+    positions = sihd_ana_pic_positions(df_mbp_master, df_track, today_str, mbp_info_map)
+    bk = sihd_ana_backup_table(act, site_master_all, positions, _sihd_td_pic_map(df_track, today_str), max_km)
+    bc = sihd_ana_backup_counts(bk)
+    n_free = sum(1 for p in positions if not p["busy"])
+    _ana_tiles([(bc["total"], "Site terdampak", "#ef4444", ""), (bc["ok"], "✅ Bisa di-backup MBP", "#10b981", f"{n_free} dari {len(positions)} MBP/CME tersedia"),
+                (bc["perlu"], "🟡 Perlu koordinasi", "#f59e0b", ""), (bc["tidak"], "❌ Tidak bisa dengan MBP", "#6b7280", ""),
+                (bc["belum"], "❔ Belum dinilai / ⏳", "#8b5cf6", "isi penyebab di tab Site Terdampak"), (bc["ditangani"], "🚐 Sudah ditangani", "#0ea5e9", "")])
+    f1, f2 = st.columns([1.2, 2])
+    nops = ["Semua NOP"] + sorted(bk["NOP"].unique(), key=lambda x: (SIHD_5_NOPS.index(x) if x in SIHD_5_NOPS else 9, x))
+    nop_pick = f1.selectbox("📍 NOP", nops, key="sihd_ana_bk_nop")
+    labs = ["Semua"] + list(dict.fromkeys(bk["Bisa_Di_Backup"]))
+    lab_pick = f2.selectbox("Hasil analisa", labs, key="sihd_ana_bk_lab")
+    v = bk
+    if nop_pick != "Semua NOP":
+        v = v[v["NOP"] == nop_pick]
+    if lab_pick != "Semua":
+        v = v[v["Bisa_Di_Backup"] == lab_pick]
+    show = v.copy()
+    show["Lama down"] = show["Lama_Down_Menit"].apply(sihd_ana_fmt_min)
+    show["Down sejak"] = show["Down_Sejak"].apply(lambda d: d.strftime("%d/%m %H:%M") if _ana_ok_dt(d) else "")
+    show["NOP"] = show["NOP"].map(lambda x: SIHD_NOP_SHORT.get(x, x))
+    show["MBP terdekat"] = show.apply(lambda r: (f"{r['MBP_Terdekat']} · {r['Jarak_Jalan_km']:.0f} km · ≈{int(r['ETA_Menit'])} mnt" if r["MBP_Terdekat"] and pd.notna(r["Jarak_Jalan_km"]) else "-"), axis=1)
+    st.dataframe(show[["Site_ID", "Nama_Site", "NOP", "Down sejak", "Lama down", "Penyebab", "Bisa_Di_Backup", "MBP terdekat", "Alasan", "Saran_Aksi"]].rename(
+        columns={"Site_ID": "Site ID", "Nama_Site": "Nama Site", "Bisa_Di_Backup": "Bisa di-backup?", "Saran_Aksi": "Saran aksi"}),
+        hide_index=True, use_container_width=True, height=int(min(max((len(show) + 1) * 36 + 12, 120), 560)),
+        column_config={"Alasan": st.column_config.TextColumn("Alasan", width="large"), "Bisa di-backup?": st.column_config.TextColumn("Bisa di-backup?", width="medium"),
+                       "MBP terdekat": st.column_config.TextColumn("MBP terdekat (tersedia)", width="medium")})
+    st.caption("Analisa otomatis dari penyebab yang diisi HD (atau terbaca dari portal) + posisi MBP/CME saat ini. Perkiraan — keputusan dispatch tetap di HD/TL.")
+
+def _ana_period_radio(key):
+    per = st.radio("Periode", SIHD_ANA_PERIODS, index=1, horizontal=True, key=key, label_visibility="collapsed")
+    return per, sihd_ana_period(per)
+
+def _ana_wide(d_from, d_to):
+    wf = "0000-00-00" if d_from.startswith("0000") else (_ana_dt(d_from + " 00:00") - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    wt = "9999-99-99" if d_to.startswith("9999") else (_ana_dt(d_to + " 00:00") + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    return wf, wt
+
+def _ana_sec_riwayat(df_track, td_df):
+    per, (d_from, d_to) = _ana_period_radio("sihd_ana_per_h")
+    ep = sihd_ana_episodes(td_df, d_from, d_to)
+    if ep.empty:
+        st.info(f"Belum ada episode site down pada periode **{per}**.")
+        return
+    wf, wt = _ana_wide(d_from, d_to)
+    epl = sihd_ana_link(ep, sihd_ana_visits(df_track, wf, wt))
+    c1, c2, c3 = st.columns([1.1, 1.4, 1.8])
+    nops = ["Semua NOP"] + sorted(epl["NOP"].unique(), key=lambda x: (SIHD_5_NOPS.index(x) if x in SIHD_5_NOPS else 9, x))
+    nop_pick = c1.selectbox("📍 NOP", nops, key="sihd_ana_h_nop")
+    st_pick = c2.radio("Status", ["Semua", "Masih down", "Sudah UP"], horizontal=True, key="sihd_ana_h_st", label_visibility="collapsed")
+    q = (c3.text_input("🔎 Cari site", key="sihd_ana_h_q", placeholder="Site ID / nama", label_visibility="collapsed") or "").strip().lower()
+    v = epl
+    if nop_pick != "Semua NOP":
+        v = v[v["NOP"] == nop_pick]
+    if st_pick == "Masih down":
+        v = v[v["Status"] == "DOWN"]
+    elif st_pick == "Sudah UP":
+        v = v[v["Status"] == "CLEAR"]
+    if q:
+        v = v[v["Site_ID"].str.lower().str.contains(q, regex=False) | v["Site_Name"].str.lower().str.contains(q, regex=False)]
+    sm = sihd_ana_summary(v)
+    _ana_tiles([(sm["n"], "Episode down", "#ef4444", f"{sm['n_sites']} site berbeda"), (sm["n_active"], "Masih down", "#f59e0b", ""),
+                (f"{sm['mttr_h']} jam" if sm["mttr_h"] is not None else "-", "Rata-rata durasi (sudah UP)", "#0ea5e9", ""),
+                (sihd_ana_fmt_min(sm["resp_med"]) if sm["resp_med"] is not None else "-", "Median respon dispatch", "#8b5cf6", "dari down ➔ dispatch pertama"),
+                (f"{int(sm['pct_visit'])}%" if sm["pct_visit"] is not None else "-", "Didatangi tim", "#10b981", ""),
+                (f"{int(sm['pct_remark'])}%" if sm["pct_remark"] is not None else "-", "Sudah di-remark HD", "#06b6d4", "")])
+    if v.empty:
+        st.info("Tidak ada data pada filter ini.")
+        return
+    show = v.head(400).copy()
+    show["Down sejak"] = show["Down_Sejak"].apply(lambda d: d.strftime("%d/%m %H:%M") if _ana_ok_dt(d) else "")
+    show["UP pada"] = show["UP_Pada"].apply(lambda d: d.strftime("%d/%m %H:%M") if _ana_ok_dt(d) else "▶ masih down")
+    show["Durasi"] = show["Durasi_Menit"].apply(sihd_ana_fmt_min)
+    show["Respon"] = show["Respon_Menit"].apply(lambda x: sihd_ana_fmt_min(x) if x is not None and not pd.isna(x) else "-")
+    show["NOP"] = show["NOP"].map(lambda x: SIHD_NOP_SHORT.get(x, x))
+    show["Penyebab"] = show["Penyebab"].replace("", "(belum diisi)")
+    st.dataframe(show[["Site_ID", "Site_Name", "NOP", "Down sejak", "UP pada", "Durasi", "Penyebab", "Kondisi", "Kunjungan", "PIC_Terlibat", "Respon"]].rename(
+        columns={"Site_ID": "Site ID", "Site_Name": "Nama Site", "PIC_Terlibat": "PIC on site"}), hide_index=True, use_container_width=True,
+        height=int(min(max((len(show) + 1) * 36 + 12, 120), 520)), column_config={"Kondisi": st.column_config.TextColumn("Kondisi / remark", width="large")})
+    if len(v) > 400:
+        st.caption(f"Menampilkan 400 dari {len(v)} episode — unduh Excel untuk data lengkap.")
+    g1, g2 = st.columns(2)
+    with g1:
+        st.caption("Penyebab down (jumlah episode)")
+        st.bar_chart(v["Penyebab"].replace("", "(belum diisi)").value_counts())
+    with g2:
+        st.caption("Episode per NOP")
+        st.bar_chart(v["NOP"].map(lambda x: SIHD_NOP_SHORT.get(x, x)).value_counts())
+    rep = sihd_ana_repeat_sites(v)
+    with st.expander(f"🔁 Site langganan down (≥2× pada periode) — {len(rep)} site", expanded=False):
+        st.dataframe(rep, hide_index=True, use_container_width=True) if len(rep) else st.caption("Tidak ada site yang down berulang pada filter ini.")
+
+def _ana_sec_tim(df_track, td_df):
+    per, (d_from, d_to) = _ana_period_radio("sihd_ana_per_t")
+    vis = sihd_ana_visits(df_track, d_from, d_to)
+    if vis.empty:
+        st.info(f"Belum ada pergerakan tim pada periode **{per}**.")
+        return
+    wf, wt = _ana_wide(d_from, d_to)
+    ep = sihd_ana_episodes(td_df, wf, wt)
+    epl = sihd_ana_link(ep, sihd_ana_visits(df_track, wf, wt)) if len(ep) else ep
+    moves = sihd_ana_team_moves(vis, ep)
+    pics = sihd_ana_pic_summary(vis, moves, epl)
+    _ana_tiles([(len(vis), "Kunjungan on-site", "#0ea5e9", f"{vis['Site_ID'].nunique()} site berbeda"), (vis["PIC"].nunique(), "PIC bergerak", "#10b981", ""),
+                (round(float(vis["Km_Jalan"].dropna().astype(float).sum())), "Km tempuh (perkiraan)", "#f59e0b", ""),
+                (int(moves["Ke_site_down"].sum()) if len(moves) else 0, "Kunjungan ke site down", "#ef4444", "pada saat site itu sedang down")])
+    pic_opts = ["Semua PIC"] + list(pics["PIC"])
+    pick = st.selectbox("👷 PIC", pic_opts, key="sihd_ana_t_pic")
+    st.markdown("##### Rekap per PIC")
+    st.dataframe(pics.rename(columns={"Hari_aktif": "Hari aktif", "Site_berbeda": "Site berbeda", "Km_perkiraan": "Km (perkiraan)", "Ke_site_down": "Ke site down",
+                                      "Pct_ke_site_down": "% ke site down", "Respon_rata2_menit": "Respon rata² (mnt)"}), hide_index=True, use_container_width=True)
+    st.markdown("##### Rute per hari — tim kemana saja")
+    mv = moves if pick == "Semua PIC" else moves[moves["PIC"] == pick]
+    st.dataframe(mv.rename(columns={"Site_berbeda": "Site berbeda", "Km_perkiraan": "Km (perkiraan)", "Ke_site_down": "Ke site down"})[["Tanggal", "PIC", "Rute", "Kunjungan", "Site berbeda", "Km (perkiraan)", "Ke site down"]],
+                 hide_index=True, use_container_width=True, height=int(min(max((len(mv) + 1) * 36 + 12, 120), 520)),
+                 column_config={"Rute": st.column_config.TextColumn("Rute (jam site ➔ jam site)", width="large")})
+
+def _ana_sec_excel(df_track, df_mbp_master, mbp_info_map, site_master_all, td_df, hd):
+    ss = st.session_state
+    per, _ = _ana_period_radio("sihd_ana_per_x")
+    st.caption("Laporan Excel berisi: Ringkasan · Terdampak Aktif + Analisa Backup · Riwayat Down · Pergerakan Tim · Rekap PIC · Kunjungan (detail) · Site Langganan Down · Log Tarikan. Semua jam WIB.")
+    if st.button("📊 Siapkan laporan Excel", type="primary", key="btn_sihd_xlsx_build"):
+        with st.spinner("Menyusun laporan Excel…"):
+            try:
+                pl = _sihd_tbl_load(SIHD_PL_CFG)
+            except Exception:
+                pl = None
+            try:
+                data, name, info = sihd_ana_build_report(td_df, df_track, df_mbp_master, mbp_info_map, site_master_all, per, float(ss.get("sihd_ana_maxkm", 120)), pl)
+                ss["sihd_xlsx"] = {"data": data, "name": name, "per": per, "ts": datetime.datetime.now().strftime("%H:%M:%S"), "info": info}
+            except Exception as e_x:
+                ss["sihd_xlsx"] = None
+                st.error(f"Gagal menyusun laporan: {e_x}")
+    xl = ss.get("sihd_xlsx")
+    if xl:
+        st.success(f"✅ Laporan siap ({xl['per']} · disusun {xl['ts']} WIB · {len(xl['data']) // 1024} KB · {xl['info']['summary']['n']} episode · {xl['info']['n_vis']} kunjungan)")
+        st.download_button("⬇️ Unduh laporan Excel (.xlsx)", data=xl["data"], file_name=xl["name"], key="dl_sihd_xlsx", use_container_width=True,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    if td_df is not None and not td_df.empty:
+        st.download_button("⬇️ Data mentah site terdampak (CSV)", data=td_df.to_csv(index=False).encode("utf-8-sig"), file_name="SiHD_Site_Terdampak.csv", mime="text/csv",
+                           key="dl_sihd_td_x", use_container_width=True)
+    st.markdown("---")
+    st.markdown("##### 📂 Upload Excel dari portal ➔ simpan ke Google Sheets")
+    _sihd_td_upload_ui(site_master_all, hd, "x")
+
+def render_sihd_analisa(df_track, df_mbp_master, mbp_info_map, site_master_all, td_df):
+    ss = st.session_state
+    hd = _clean_cell_str(ss.get("sihd_hd_name_aktif")).strip() or "Helpdesk"
+    today_str = datetime.date.today().strftime("%Y-%m-%d")
+    sec = st.radio("Bagian", ["🛡️ Analisa Backup", "🕘 Riwayat Down", "🚐 Pergerakan Tim", "📥 Excel & Upload"], horizontal=True, key="sihd_ana_sec", label_visibility="collapsed")
+    if sec.startswith("🛡️"):
+        _ana_sec_backup(df_track, df_mbp_master, mbp_info_map, site_master_all, td_df, today_str)
+    elif sec.startswith("🕘"):
+        _ana_sec_riwayat(df_track, td_df)
+    elif sec.startswith("🚐"):
+        _ana_sec_tim(df_track, td_df)
+    else:
+        _ana_sec_excel(df_track, df_mbp_master, mbp_info_map, site_master_all, td_df, hd)
+
+@_ux_fragment
+def _sihd_ana_tab(df_mbp_master, mbp_info_map, site_master_all):
+    """Tab Riwayat & Analisa sebagai fragment (ganti bagian/periode/filter hanya memuat ulang tab ini)."""
+    ss = st.session_state
+    if ss.pop("_sihd_full_rerun", False):
+        st.rerun()
+    df_track = sihd_fast_load_tracking(force=False)
+    td_df = _sihd_tbl_load(SIHD_TD_CFG)
+    render_sihd_analisa(df_track, df_mbp_master, mbp_info_map, site_master_all, td_df)
 
 # =========================================================================
 # 🗒️ SiHD SIMPEL — HD cukup catat SITE ID + PIC. Rekap: berapa kali on site & ke mana saja.
@@ -6424,7 +8724,7 @@ def _sihd_sp_dispatch_tab(mbp_info_map, site_master_all):
                        mime="text/csv", key="dl_sihd_sp_csv", use_container_width=True)
 
 def render_sihd_simple(df_mbp_cloud, df_mbp_master, mbp_info_map, site_master_all, src_lbl=""):
-    """Satu halaman SiHD, dua tab: 📡 Site Terdampak (tarik ENOM + remark HD) dan 🚐 Dispatch & Rekap (Site ID + PIC)."""
+    """Satu halaman SiHD, tiga tab: 📡 Site Terdampak (SiteDown/ENOM + remark HD) · 🚐 Dispatch & Rekap · 📈 Riwayat & Analisa. Sinkron ENOM berjalan otomatis di latar belakang."""
     ss = st.session_state
     today = datetime.date.today()
     today_str = today.strftime("%Y-%m-%d")
@@ -6434,26 +8734,33 @@ def render_sihd_simple(df_mbp_cloud, df_mbp_master, mbp_info_map, site_master_al
     if now_t - ss.get("sihd_hd_last_sync", now_t) > 150:     # sinkron ringan agar catatan HD lain ikut terlihat (tombol ☁️ Sync = sinkron sekarang)
         df_mbp_cloud = sihd_fast_load_tracking(force=True)
         _sihd_tbl_load(SIHD_TD_CFG, force=True)
+        ss["sihd_td_seen_ver"] = _sihd_td_shared().get("ver", 0)
         ss["sihd_hd_last_sync"] = now_t
 
     hd_now = _clean_cell_str(ss.get("sihd_hd_name_aktif")).strip() or "Helpdesk"
     try:
-        sihd_td_maybe_auto_pull(site_master_all, hd_now)       # tarik otomatis (semua HD berbagi 1 jadwal); gagal tidak mengubah data
+        sihd_td_maybe_auto_pull(site_master_all, hd_now)       # cadangan: tarik saat halaman dibuka bila belum ada tarikan / worker tidak sehat
     except Exception as e_auto:
         ss["sihd_td_flash"] = ("err", f"❌ Tarik otomatis gagal: {e_auto}")
+    try:
+        sihd_worker_ensure(site_master_all, sihd_td_get_cfg())  # worker latar belakang: menarik SiteDown/ENOM tiap N menit walau tak ada yang membuka halaman
+    except Exception as e_w:
+        ss["sihd_top_flash"] = ("warn", f"⚠️ Sinkron otomatis latar belakang tidak bisa dijalankan: {e_w}")
     td_df = _sihd_tbl_load(SIHD_TD_CFG)
     act = sihd_td_active_df(td_df)
     v_today = _sihd_sp_visits(df_mbp_cloud, today_str, today_str)
     ux_hero(
         "HELPDESK · SITE TERDAMPAK & DISPATCH TIM MBP/CME",
         "SiHD — Terdampak & Dispatch",
-        "Pantau site terdampak dari ENOM, isi remark penyebabnya, dan catat dispatch tim MBP. Semua tersimpan di Google Sheets. Waktu = WIB.",
+        "Pantau site terdampak dari SiteDown & ENOM (sinkron otomatis), isi remark penyebabnya, catat dispatch tim MBP, dan lihat riwayat & analisa backup. Semua tersimpan di Google Sheets. Waktu = WIB.",
         stats=[(f"{len(act)}", "🔴 Site Terdampak"), (f"{len(v_today)}", "🚐 Dispatch Hari Ini"), (f"{len({v['pic'].lower() for v in v_today})}", "👷 PIC Bergerak"),
                (f"{len({v['sid'] for v in v_today})}", "📍 Site Dikunjungi")],
     )
     fl = ss.pop("sihd_top_flash", None)
     if fl:
         {"ok": st.success, "warn": st.warning, "err": st.error}.get(fl[0], st.info)(fl[1])
+
+    _sihd_sync_strip()                                          # status sinkron hidup (menyegarkan diri tiap 20 detik tanpa mengganggu isian)
 
     # ---------- Baris atas: Nama HD · Sync ----------
     h1, h3 = st.columns([2.4, 0.8])
@@ -6465,15 +8772,19 @@ def render_sihd_simple(df_mbp_cloud, df_mbp_master, mbp_info_map, site_master_al
         if st.button("☁️ Sync", key="btn_sihd_sp_sync", use_container_width=True, help="Ambil catatan terbaru dari Google Sheets"):
             sihd_fast_load_tracking(force=True)
             _sihd_tbl_load(SIHD_TD_CFG, force=True)
+            sh_ = _sihd_td_shared()
+            ss["sihd_td_seen_ver"], ss["sihd_td_seen_chg"] = sh_.get("ver", 0), sh_.get("chg", 0)
             ss["sihd_hd_last_sync"] = time.time()
             ss["sihd_top_flash"] = ("ok", "✅ Data tersinkron dengan Google Sheets.")
             st.rerun()
 
-    tab_td, tab_dp = st.tabs(["📡 Site Terdampak", "🚐 Dispatch & Rekap"])
+    tab_td, tab_dp, tab_an = st.tabs(["📡 Site Terdampak", "🚐 Dispatch & Rekap", "📈 Riwayat & Analisa"])
     with tab_td:
         _sihd_td_tab(mbp_info_map, site_master_all)
     with tab_dp:
         _sihd_sp_dispatch_tab(mbp_info_map, site_master_all)
+    with tab_an:
+        _sihd_ana_tab(df_mbp_master, mbp_info_map, site_master_all)
 
 # -------------------------------------------------------------------------
 # 👥 ENGINE COMPACT PER-PIC COMMAND MATRIX & AUTO-DIAGNOSA RCA (PROTECT TIM MBP)
