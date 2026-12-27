@@ -61,7 +61,8 @@ def render_header_logo(is_login=False):
     logo_candidates = [
         (LOGO_UTAMA, "image/webp"),
         ("logo.png", "image/png"),
-        ("logo.webp", "image/webp")
+        ("logo.webp", "image/webp"),
+        ("logo.png.webp", "image/webp")
     ]
     for filename, mime in logo_candidates:
         if os.path.exists(filename):
@@ -1205,6 +1206,10 @@ MASTER_TIM_ROLES = [
     "Lainnya"
 ]
 
+def _find_combat_plk_file():
+    """File Combat NOP Palangkaraya; akhiran nama boleh berbeda (mis. '_1', ' (1)', atau tanpa akhiran)."""
+    return _find_first_existing(["Combat NOP Palangkaraya_1.xlsx", "Combat NOP Palangkaraya.xlsx"], "*Combat NOP Palangkaraya*.xlsx")
+
 COLS_MASTER_TIM_PLK = ["NAMA", "ROLE", "CLUSTER", "STATUS_AKTIF", "NO_HP", "LAT_HB", "LON_HB", "UPDATED_AT"]
 COLS_MASTER_TIM_PBU = ["NAMA", "NOP", "ROLE", "STATUS_AKTIF", "NO_HP", "Latitude Berangkat", "Longtitude Berangkat", "UPDATED_AT"]
 
@@ -1317,8 +1322,9 @@ def load_site_master_plk():
         pass
 
     try:
-        if os.path.exists("Combat NOP Palangkaraya_1.xlsx"):
-            df_cb = read_excel_cached("Combat NOP Palangkaraya_1.xlsx", sheet_name="Combat NOP Palangkaraya")
+        combat_file = _find_combat_plk_file()
+        if combat_file:
+            df_cb = read_excel_cached(combat_file, sheet_name="Combat NOP Palangkaraya")
             if 'siteid' in df_cb.columns:
                 for val in df_cb['siteid'].dropna().astype(str).str.strip().tolist():
                     if val:
@@ -18407,9 +18413,10 @@ elif menu == "🗺️ Sysinfomap (Peta & Populasi Site)":
                 pass
 
     combat_excel_ids = set()
-    if os.path.exists("Combat NOP Palangkaraya_1.xlsx"):
+    combat_file = _find_combat_plk_file()
+    if combat_file:
         try:
-            df_cb_xl = read_excel_cached("Combat NOP Palangkaraya_1.xlsx", sheet_name="Combat NOP Palangkaraya")
+            df_cb_xl = read_excel_cached(combat_file, sheet_name="Combat NOP Palangkaraya")
             if 'siteid' in df_cb_xl.columns:
                 combat_excel_ids = set(df_cb_xl['siteid'].dropna().astype(str).str.strip().str.upper())
                 master_excel_ids.update(combat_excel_ids)
