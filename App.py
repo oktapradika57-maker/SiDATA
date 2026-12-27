@@ -31,6 +31,7 @@ import tempfile
 import re
 import zipfile
 import time
+import hashlib
 import importlib.util as _imp_util
 # ⏰ Zona waktu SiDATA = WIB (UTC+7). Server cloud umumnya UTC ➔ semua datetime.now()/date.today() & jam laporan ikut WIB.
 os.environ["TZ"] = "WIB-7"          # format POSIX (tidak butuh database zona waktu di server)
@@ -1430,7 +1431,20 @@ def _ux_shrink_photo(raw, max_w=1600, quality=88, min_bytes=450_000):
     except Exception:
         return raw
 
+class UnggahGagal(Exception):
+    """Berkas dipilih petugas tetapi tidak berhasil sampai ke Cloudinary. Pesannya siap ditampilkan ke petugas."""
+
+def _alasan_unggah_gagal(err):
+    msg = str(err or "").lower()
+    if "too large" in msg:
+        return "ukuran file terlalu besar"
+    if "invalid image" in msg or "unsupported" in msg or "empty file" in msg:
+        return "file rusak, kosong, atau bukan format foto yang didukung"
+    return "koneksi terputus atau server penyimpanan foto sedang bermasalah"
+
 def upload_image(file_obj, folder_name="solar_bts_healthcheck"):
+    """Mengembalikan URL foto, atau None bila memang tidak ada foto. Unggahan yang gagal melempar UnggahGagal
+    supaya tidak pernah tertukar dengan "tidak ada foto". Dari form, pakai BatchUnggah."""
     if file_obj is not None:
         try:
             import cloudinary
@@ -1455,17 +1469,11 @@ def upload_image(file_obj, folder_name="solar_bts_healthcheck"):
                     {'quality': 'auto:eco', 'fetch_format': 'auto'}
                 ]
             )
-            return response.get('secure_url')
-        except Exception: return None
+            return response['secure_url']
+        except Exception as e:
+            print(f"[UNGGAH GAGAL] {folder_name}: {type(e).__name__}: {e}")
+            raise UnggahGagal(_alasan_unggah_gagal(e)) from e
     return None
-
-def upload_multiple_images(file_objs, folder_name="solar_bts_healthcheck"):
-    urls = []
-    if file_objs:
-        for file in file_objs:
-            url = upload_image(file, folder_name)
-            if url: urls.append(url)
-    return urls
 
 def upload_datalog(file_obj, folder_name="prev_datalog"):
     if file_obj is not None:
@@ -1486,9 +1494,76 @@ def upload_datalog(file_obj, folder_name="prev_datalog"):
                 resource_type="raw", 
                 public_id=file_obj.name
             )
-            return response.get('secure_url')
-        except Exception as e: return None
+            return response['secure_url']
+        except Exception as e:
+            print(f"[UNGGAH GAGAL] {folder_name}: {type(e).__name__}: {e}")
+            raise UnggahGagal(_alasan_unggah_gagal(e)) from e
     return None
+
+# Nama yang dilihat petugas untuk tiap foto parameter di form Site Reguler
+LABEL_FOTO_REG = {
+    "v_rn": "Foto Teg AC R-N", "v_sn": "Foto Teg AC S-N", "v_tn": "Foto Teg AC T-N",
+    "i_r": "Foto Load AC R", "i_s": "Foto Load AC S", "i_t": "Foto Load AC T",
+    "ldc": "Foto Load DC", "bcl": "Foto BCL", "cap": "Foto Capacity", "mod": "Foto Module",
+    "gen_v": "Foto Tegangan Genset", "gen_i": "Foto Arus Genset", "gen_ats": "Foto Panel ATS",
+    "gen_issue": "Foto Fisik Mesin", "gen_hm": "Foto Hour Meter", "gen_bbm": "Foto Tangki/Sisa BBM",
+}
+
+class BatchUnggah:
+    """Semua unggahan dari satu kali tekan tombol simpan.
+
+    Kegagalan dicatat per berkas, dan form WAJIB memeriksa lapor_gagal() sebelum menulis ke Google Sheets.
+    URL berkas yang sudah berhasil diingat di sesi, jadi saat petugas menekan tombol lagi hanya berkas yang
+    gagal yang dikirim ulang. Isian form tidak hilang karena halaman tidak dikosongkan."""
+    _KUNCI_SESI = "_unggah_tersimpan"
+
+    def __init__(self):
+        self.gagal = []
+        self.jumlah = 0
+
+    def _kirim(self, fungsi, file_obj, folder_name, label):
+        if file_obj is None:
+            return None
+        self.jumlah += 1
+        nama = str(getattr(file_obj, "name", "") or "berkas")
+        tersimpan = st.session_state.setdefault(self._KUNCI_SESI, {})
+        kunci = (folder_name, nama, hashlib.sha256(file_obj.getvalue()).hexdigest())
+        if kunci not in tersimpan:
+            try:
+                tersimpan[kunci] = fungsi(file_obj, folder_name)
+            except UnggahGagal as e:
+                self.gagal.append((label, nama, str(e)))
+                return None
+        return tersimpan[kunci]
+
+    def foto(self, file_obj, folder_name="solar_bts_healthcheck", label="Foto"):
+        return self._kirim(upload_image, file_obj, folder_name, label)
+
+    def banyak_foto(self, file_objs, folder_name="solar_bts_healthcheck", label="Foto"):
+        urls = [self.foto(f, folder_name, label) for f in (file_objs or [])]
+        return [u for u in urls if u]
+
+    def datalog(self, file_obj, folder_name="prev_datalog", label="Datalog"):
+        return self._kirim(upload_datalog, file_obj, folder_name, label)
+
+    def dokumen(self, file_obj, folder_name, label="Berkas"):
+        """PDF dikirim utuh, selain itu diperlakukan sebagai foto."""
+        if file_obj is not None and file_obj.name.lower().endswith(".pdf"):
+            return self.datalog(file_obj, folder_name, label)
+        return self.foto(file_obj, folder_name, label)
+
+    def lapor_gagal(self):
+        """True bila ada berkas yang gagal; pesannya sudah ditampilkan dan pemanggil TIDAK boleh menyimpan laporan."""
+        if not self.gagal:
+            st.session_state.pop(self._KUNCI_SESI, None)
+            return False
+        daftar = "\n".join(f"- **{label}**: `{nama.replace('`', '')}` ({alasan})" for label, nama, alasan in self.gagal)
+        st.error(
+            f"❌ **BELUM TERSIMPAN.** {len(self.gagal)} dari {self.jumlah} berkas gagal diunggah:\n\n{daftar}\n\n"
+            "Isian dan foto Anda masih ada di form ini. Periksa sinyal, lalu **tekan tombol simpan yang sama sekali lagi**. "
+            "Berkas yang sudah berhasil tidak dikirim ulang. Jika berkas yang sama terus gagal, hapus dengan tanda ✕ lalu pilih foto lain."
+        )
+        return True
 
 def tampilkan_grid_foto(url_data, caption=""):
     if not url_data: return
@@ -12893,13 +12968,12 @@ def _sv_step_ajukan(store, user, f, rab, calc):
 
 def _sv_submit(store, user, f, rab, calc):
     with st.spinner("Menyimpan RAB & membuat Excel..."):
-        urls = []
-        for name, raw in f["evidence"]:
-            class _F:                                   
-                def __init__(s, b): s.b = b
-                def getvalue(s): return s.b
-            u = upload_image(_F(raw), "sisava_rab_evidence")
-            if u: urls.append(u)
+        class _F:
+            def __init__(s, n, b): s.name, s.b = n, b
+            def getvalue(s): return s.b
+        unggah = BatchUnggah()
+        urls = unggah.banyak_foto([_F(name, raw) for name, raw in f["evidence"]], "sisava_rab_evidence", "Evidence harga")
+        if unggah.lapor_gagal(): return
         all_urls = list(f.get("old_urls") or []) + urls
         try:
             if f.get("edit_id"):
@@ -13206,12 +13280,9 @@ def sv_page_kerja(user, recs):
     cat = st.text_area("Catatan pekerjaan", key="svw_kc_" + pick, height=80)
     if st.button("📤 Kirim Bukti Pekerjaan", type="primary", use_container_width=True, key="svw_ksend_" + pick, disabled=not fs):
         with st.spinner("Mengunggah bukti..."):
-            urls = []
-            for fobj in fs:
-                u = upload_datalog(fobj, "sisava_pekerjaan") if fobj.name.lower().endswith(".pdf") else upload_image(fobj, "sisava_pekerjaan")
-                if u: urls.append(u)
-        if len(urls) < len(fs): st.error("Sebagian berkas gagal diunggah (%d dari %d berhasil). Coba lagi." % (len(urls), len(fs)))
-        else:
+            unggah = BatchUnggah()
+            urls = [unggah.dokumen(fobj, "sisava_pekerjaan", "Bukti pekerjaan") for fobj in fs]
+        if not unggah.lapor_gagal():
             ss = st.session_state; ss["svw_kc_tmp"] = cat
             _sv_act(pick, "kerja_upload", "svw_kc_tmp", {"urls": urls}); st.rerun()
 
@@ -14954,27 +15025,28 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                         st.error("⚠️ Mohon pilih Pelaksana / FME!")
                     else:
                         with st.spinner("⏳ Sedang memproses dan mengamankan data ke Cloud..."):
-                            url_sites = upload_multiple_images(site_photos, "prev_view")
-                            url_shadings = upload_multiple_images(shading_photos, "prev_shade")
-                            url_rects = upload_multiple_images(rect_photos, "prev_rect")
-                            url_gensets = upload_multiple_images(genset_photos, "prev_genset")
-                            url_grds = upload_multiple_images(grd_photos, "prev_grd")
+                            unggah = BatchUnggah()
+                            url_sites = unggah.banyak_foto(site_photos, "prev_view", "Foto View Site")
+                            url_shadings = unggah.banyak_foto(shading_photos, "prev_shade", "Foto Shading")
+                            url_rects = unggah.banyak_foto(rect_photos, "prev_rect", "Foto Rectifier")
+                            url_gensets = unggah.banyak_foto(genset_photos, "prev_genset", "Foto Genset & BBM")
+                            url_grds = unggah.banyak_foto(grd_photos, "prev_grd", "Foto Grounding")
                             
                             datalog_urls = []
                             if datalog_files:
                                 for df in datalog_files:
-                                    du = upload_datalog(df, "prev_datalog")
+                                    du = unggah.datalog(df, "prev_datalog")
                                     if du: datalog_urls.append({"name": df.name, "url": du})
 
                             p_res = []
                             for p in panel_data:
                                 if p.get("tipe") == "Individu":
-                                    p_res.append({"Tipe": "Individu", "Panel": p["id"], "Voc": p["voc"], "Isc": p["isc"], "Kondisi": p["kondisi"], "URL_Before": upload_image(p["foto_before_obj"]), "URL_After": upload_image(p["foto_after_obj"])})
+                                    p_res.append({"Tipe": "Individu", "Panel": p["id"], "Voc": p["voc"], "Isc": p["isc"], "Kondisi": p["kondisi"], "URL_Before": unggah.foto(p["foto_before_obj"], label=f"{p['id']} Kondisi"), "URL_After": unggah.foto(p["foto_after_obj"], label=f"{p['id']} Pengukuran")})
                                 else:
-                                    p_res.append({"Tipe": "Seri", "Panel": p["id"], "Qty": p["qty"], "Voc": p["voc"], "Isc": p["isc"], "Kondisi": p["kondisi"], "URLs_Before": upload_multiple_images(p["foto_before_objs"]), "URLs_After": upload_multiple_images(p["foto_after_objs"])})
+                                    p_res.append({"Tipe": "Seri", "Panel": p["id"], "Qty": p["qty"], "Voc": p["voc"], "Isc": p["isc"], "Kondisi": p["kondisi"], "URLs_Before": unggah.banyak_foto(p["foto_before_objs"], label=f"{p['id']} Kondisi"), "URLs_After": unggah.banyak_foto(p["foto_after_objs"], label=f"{p['id']} Pengukuran")})
                             
                             b_res = []
-                            for b in bat_data: b_res.append({"Baterai": b["id"], "Voltase": b["voltase"], "Suhu": b["suhu"], "Kondisi": b["kondisi"], "URL_Fotos": upload_multiple_images(b["foto_objs"])})
+                            for b in bat_data: b_res.append({"Baterai": b["id"], "Voltase": b["voltase"], "Suhu": b["suhu"], "Kondisi": b["kondisi"], "URL_Fotos": unggah.banyak_foto(b["foto_objs"], label=f"Foto {b['id']}")})
 
                             tek_str_final = ", ".join(technician_name)
                             report_dict = {
@@ -15005,8 +15077,9 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                 "extras_fisik": [], "extras_panel": [], "extras_baterai": [], "extras_elektrikal": []
                             }
                             
-                            sheet = connect_gsheets("Report Preventive")
-                            if sheet:
+                            if unggah.lapor_gagal():
+                                pass  # laporan sengaja tidak ditulis
+                            elif sheet := connect_gsheets("Report Preventive"):
                                 row_data = [
                                     report_dict.get('timestamp', ''), report_dict.get('site_name', ''),
                                     report_dict.get('nop', ''), report_dict.get('teknisi', ''),
@@ -15204,23 +15277,24 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                         st.error(f"⚠️ **LAPORAN DITOLAK!** Tim wajib melengkapi seluruh data dan foto sesuai Action yang dipilih. Data yang masih kosong:\n- " + "\n- ".join(item_kurang))
                     else:
                         with st.spinner("⏳ Sedang memproses dan mengamankan seluruh foto eviden ke Cloud..."):
-                            url_probs = upload_multiple_images(foto_prob, "reg_prob")
-                            url_acts = upload_multiple_images(foto_act, "reg_act")
-                            url_tw_full = upload_multiple_images(cond_files.get('f_tw_full'), "reg_tower")
-                            url_tw_defect = upload_multiple_images(cond_files.get('f_tw_defect'), "reg_tower")
+                            unggah = BatchUnggah()
+                            url_probs = unggah.banyak_foto(foto_prob, "reg_prob", "Foto Problem")
+                            url_acts = unggah.banyak_foto(foto_act, "reg_act", "Foto Action")
+                            url_tw_full = unggah.banyak_foto(cond_files.get('f_tw_full'), "reg_tower", "Foto Tower Full Body")
+                            url_tw_defect = unggah.banyak_foto(cond_files.get('f_tw_defect'), "reg_tower", "Foto Kerusakan Tower")
                             
                             cond_data['url_tw_full'] = url_tw_full
                             cond_data['url_tw_defect'] = url_tw_defect
                             
                             if show_cond_power:
                                 for k_f in ['v_rn', 'v_sn', 'v_tn', 'i_r', 'i_s', 'i_t', 'ldc', 'bcl', 'cap', 'mod']:
-                                    cond_data[f'url_{k_f}'] = upload_image(cond_files.get(f'f_{k_f}'), "reg_param")
+                                    cond_data[f'url_{k_f}'] = unggah.foto(cond_files.get(f'f_{k_f}'), "reg_param", LABEL_FOTO_REG[k_f])
                                 cond_data['volt_ac_rst'] = f"{cond_data['v_rn']} / {cond_data['v_sn']} / {cond_data['v_tn']}"
                                 cond_data['load_ac_rst'] = f"{cond_data['i_r']} / {cond_data['i_s']} / {cond_data['i_t']}"
                                 
                             if show_cond_genset:
                                 for k_g in ['gen_v', 'gen_i', 'gen_ats', 'gen_issue', 'gen_hm', 'gen_bbm']:
-                                    cond_data[f'url_{k_g}'] = upload_image(cond_files.get(f'f_{k_g}'), "reg_param")
+                                    cond_data[f'url_{k_g}'] = unggah.foto(cond_files.get(f'f_{k_g}'), "reg_param", LABEL_FOTO_REG[k_g])
                             
                             tek_str_reg = ", ".join(teknisi_reg)
                             report_dict = {
@@ -15244,8 +15318,9 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                 "extras_fisik": [], "extras_panel": [], "extras_baterai": [], "extras_elektrikal": []
                             }
                             
-                            sheet = connect_gsheets("Report Preventive")
-                            if sheet:
+                            if unggah.lapor_gagal():
+                                pass  # laporan sengaja tidak ditulis
+                            elif sheet := connect_gsheets("Report Preventive"):
                                 row_data = [
                                     report_dict.get('timestamp', ''), report_dict.get('site_name', ''),
                                     report_dict.get('nop', ''), report_dict.get('teknisi', ''),
@@ -15448,16 +15523,17 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                             st.error(f"⚠️ **LAPORAN DITOLAK!** Mohon lengkapi isian berikut:\n- " + "\n- ".join(item_kurang))
                         else:
                             with st.spinner("⏳ Sedang memproses dan mengamankan data Project ke Cloud..."):
+                                unggah = BatchUnggah()
                                 url_awal, url_proses, url_akhir = [], [], []
                                 url_sva1, url_sva2 = [], []
 
                                 if jenis_project == "PO":
-                                    url_awal = upload_multiple_images(proj_files.get('foto_awal'), "proj_po")
-                                    url_proses = upload_multiple_images(proj_files.get('foto_proses'), "proj_po")
-                                    url_akhir = upload_multiple_images(proj_files.get('foto_akhir'), "proj_po")
+                                    url_awal = unggah.banyak_foto(proj_files.get('foto_awal'), "proj_po", "Foto Before")
+                                    url_proses = unggah.banyak_foto(proj_files.get('foto_proses'), "proj_po", "Foto On Progress")
+                                    url_akhir = unggah.banyak_foto(proj_files.get('foto_akhir'), "proj_po", "Foto After / BAST")
                                 else:
-                                    url_sva1 = upload_multiple_images(proj_files.get('foto_sva_1'), "proj_sva")
-                                    url_sva2 = upload_multiple_images(proj_files.get('foto_sva_2'), "proj_sva")
+                                    url_sva1 = unggah.banyak_foto(proj_files.get('foto_sva_1'), "proj_sva", "Foto View Site")
+                                    url_sva2 = unggah.banyak_foto(proj_files.get('foto_sva_2'), "proj_sva", "Foto Temuan SVA")
 
                                 proj_data['url_awal'] = url_awal
                                 proj_data['url_proses'] = url_proses
@@ -15484,8 +15560,9 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                     "total_load": "-", "cond_data": {}
                                 }
 
-                                sheet = connect_gsheets("Project")
-                                if sheet:
+                                if unggah.lapor_gagal():
+                                    pass  # laporan sengaja tidak ditulis
+                                elif sheet := connect_gsheets("Project"):
                                     row_data = [
                                         report_dict.get('timestamp', ''), report_dict.get('site_name', ''),
                                         report_dict.get('nop', ''), report_dict.get('teknisi', ''),
@@ -15645,11 +15722,12 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                 else:
                     with st.spinner("⏳ Sedang mengunggah foto ke Cloud & menyimpan data Laporan..."):
                         
-                        url_pb_site = upload_multiple_images(pb_foto_site, "pb_site")
-                        url_pb_recti = upload_multiple_images(pb_foto_recti, "pb_recti")
-                        url_pb_listrik = upload_multiple_images(pb_foto_listrik, "pb_listrik")
-                        url_pb_genset = upload_multiple_images(pb_foto_genset, "pb_genset")
-                        url_pb_act = upload_multiple_images(pb_foto_act, "pb_action")
+                        unggah = BatchUnggah()
+                        url_pb_site = unggah.banyak_foto(pb_foto_site, "pb_site", "Foto Site")
+                        url_pb_recti = unggah.banyak_foto(pb_foto_recti, "pb_recti", "Foto Rectifier, Baterai & ENVA")
+                        url_pb_listrik = unggah.banyak_foto(pb_foto_listrik, "pb_listrik", "Foto Kelistrikan & ACPDB")
+                        url_pb_genset = unggah.banyak_foto(pb_foto_genset, "pb_genset", "Foto Genset & BBM")
+                        url_pb_act = unggah.banyak_foto(pb_foto_act, "pb_action", "Foto Temuan / Action")
                         
                         report_dict = {
                             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -15677,8 +15755,9 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                             "panel_data": [], "battery_data": [], "url_sites": [], "total_load": "-", "rect_out_v": "-", "sparepart": "-"
                         }
                         
-                        sheet_pbu = connect_gsheets("Report PBU")
-                        if sheet_pbu:
+                        if unggah.lapor_gagal():
+                            pass  # laporan sengaja tidak ditulis
+                        elif sheet_pbu := connect_gsheets("Report PBU"):
                             row_data = [
                                 report_dict['timestamp'], report_dict['site_name'], report_dict['nop'], 
                                 report_dict['teknisi'], report_dict['status'], json.dumps(report_dict)
@@ -18285,38 +18364,45 @@ elif menu == "💎 Executive Project Dashboard":
 
                     if st.button("💾 SIMPAN UPDATE PO & KALKULASI ULANG MARGIN", type="primary", use_container_width=True, key=f"btn_save_lux_{sel_proj_idx}"):
                         with st.spinner("⏳ Menyimpan perubahan tabel, dana support & mengunggah foto susulan ke Cloud..."):
-                            r['proj_data']['tabel_pekerjaan'] = updated_po_table.astype(str).to_dict('records')
-                            r['proj_data']['nilai_po'] = new_nilai_po
-                            r['proj_data']['note_akhir'] = new_note_proj
-                            try:
-                                v_po_new = float(str(new_nilai_po).replace('.', '').replace(',', ''))
-                            except:
-                                v_po_new = 0.0
-                            t_cost_new = pd.to_numeric(updated_po_table["Budget Per Site"], errors='coerce').fillna(0).sum() if not updated_po_table.empty else 0.0
-                            t_sup_new = pd.to_numeric(updated_po_table["Dana Tersupport"], errors='coerce').fillna(0).sum() if not updated_po_table.empty else 0.0
-                            avg_p_new = pd.to_numeric(updated_po_table["Progress (%)"], errors='coerce').fillna(0).mean() if not updated_po_table.empty else 0.0
+                            # Foto diunggah dulu: data PO di memori baru diubah setelah semua foto pasti sampai
+                            unggah = BatchUnggah()
+                            foto_susulan = {
+                                'url_awal': unggah.banyak_foto(up_p_awal, "proj_po", "Foto Before"),
+                                'url_proses': unggah.banyak_foto(up_p_pros, "proj_po", "Foto On Progress"),
+                                'url_akhir': unggah.banyak_foto(up_p_akh, "proj_po", "Foto After / BAST"),
+                            }
+                            if unggah.lapor_gagal():
+                                pass  # perubahan PO sengaja tidak ditulis
+                            elif not (sheet := connect_gsheets(r.get('_sheet', 'Project'))):
+                                st.error("⚠️ Gagal menyambung ke Server Database. Perubahan PO belum tersimpan.")
+                            else:
+                                r['proj_data']['tabel_pekerjaan'] = updated_po_table.astype(str).to_dict('records')
+                                r['proj_data']['nilai_po'] = new_nilai_po
+                                r['proj_data']['note_akhir'] = new_note_proj
+                                try:
+                                    v_po_new = float(str(new_nilai_po).replace('.', '').replace(',', ''))
+                                except:
+                                    v_po_new = 0.0
+                                t_cost_new = pd.to_numeric(updated_po_table["Budget Per Site"], errors='coerce').fillna(0).sum() if not updated_po_table.empty else 0.0
+                                t_sup_new = pd.to_numeric(updated_po_table["Dana Tersupport"], errors='coerce').fillna(0).sum() if not updated_po_table.empty else 0.0
+                                avg_p_new = pd.to_numeric(updated_po_table["Progress (%)"], errors='coerce').fillna(0).mean() if not updated_po_table.empty else 0.0
 
-                            r['proj_data']['total_cost'] = float(t_cost_new)
-                            r['proj_data']['total_support'] = float(t_sup_new)
-                            r['proj_data']['pending_finance'] = float(max(t_cost_new - t_sup_new, 0.0))
-                            r['proj_data']['margin'] = float(v_po_new - t_cost_new)
-                            r['proj_data']['avg_progress'] = float(avg_p_new)
-                            r['status'] = new_status_proj
+                                r['proj_data']['total_cost'] = float(t_cost_new)
+                                r['proj_data']['total_support'] = float(t_sup_new)
+                                r['proj_data']['pending_finance'] = float(max(t_cost_new - t_sup_new, 0.0))
+                                r['proj_data']['margin'] = float(v_po_new - t_cost_new)
+                                r['proj_data']['avg_progress'] = float(avg_p_new)
+                                r['status'] = new_status_proj
 
-                            if up_p_awal:
-                                r['proj_data']['url_awal'] = r['proj_data'].get('url_awal', []) + upload_multiple_images(up_p_awal, "proj_po")
-                            if up_p_pros:
-                                r['proj_data']['url_proses'] = r['proj_data'].get('url_proses', []) + upload_multiple_images(up_p_pros, "proj_po")
-                            if up_p_akh:
-                                r['proj_data']['url_akhir'] = r['proj_data'].get('url_akhir', []) + upload_multiple_images(up_p_akh, "proj_po")
+                                for k_foto, urls_baru in foto_susulan.items():
+                                    if urls_baru:
+                                        r['proj_data'][k_foto] = r['proj_data'].get(k_foto, []) + urls_baru
 
-                            sheet = connect_gsheets(r.get('_sheet', 'Project'))
-                            if sheet:
                                 sheet.update_cell(r.get('_row', sel_proj_idx + 2), 5, new_status_proj)
                                 sheet.update_cell(r.get('_row', sel_proj_idx + 2), 6, json.dumps(r, default=str))
                                 fetch_data_from_gsheets.clear()
-                        st.success("✅ BERHASIL! Data Rute, Dana Tersupport, Timeline, Margin & Foto PO telah diperbarui.")
-                        st.rerun()
+                                st.success("✅ BERHASIL! Data Rute, Dana Tersupport, Timeline, Margin & Foto PO telah diperbarui.")
+                                st.rerun()
 
                     st.markdown("#### 🖼️ Galeri Dokumentasi PO Saat Ini")
                     gt1, gt2, gt3 = st.tabs(["📸 Foto Kondisi Awal (Before)", "📸 Foto Pengerjaan (On Progress)", "📸 Foto Selesai (After / BAST)"])
@@ -19581,7 +19667,8 @@ elif menu == "📋 Program NOP & Task Force":
                             st.error("⚠️ Site ID, Lokasi/Titik Hard Access, dan Keterangan Detail wajib diisi!")
                         else:
                             with st.spinner("⏳ Mengunggah foto ke Cloudinary & menyimpan ke Google Sheets (`Site Hard Akses`)..."):
-                                urls_ha = upload_multiple_images(ha_photos_up, "hard_access_pbu") if ha_photos_up else []
+                                unggah = BatchUnggah()
+                                urls_ha = unggah.banyak_foto(ha_photos_up, "hard_access_pbu", "Foto Hard Access")
                                 rec_id = f"HA-PBU-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
                                 row_ha = {
                                     "Record_ID": rec_id,
@@ -19625,7 +19712,9 @@ elif menu == "📋 Program NOP & Task Force":
                                     "Keterangan_Detail": row_ha["Keterangan_Detail"],
                                     "Foto_URLs": row_ha["Foto_URLs"]
                                 }
-                                if gsheet_append_row("Site Hard Akses", COLS_SITE_HARD_AKSES, row_sha_pbu):
+                                if unggah.lapor_gagal():
+                                    pass  # laporan sengaja tidak ditulis
+                                elif gsheet_append_row("Site Hard Akses", COLS_SITE_HARD_AKSES, row_sha_pbu):
                                     st.success(f"✅ Report Hard Access **{ha_sid}** ({len(urls_ha)} foto) berhasil disimpan ke sheet **`Site Hard Akses`** & otomatis tampil di Peta!")
                                     st.rerun()
                                 else:
@@ -19710,10 +19799,13 @@ elif menu == "📋 Program NOP & Task Force":
                                 add_ha_pics = st.file_uploader("➕ Tambah Foto Susulan:", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, key=f"add_ha_pic_{ha['record_id']}_{idx_h}")
                                 if st.button("💾 Simpan Update & Foto Susulan", type="primary", key=f"btn_upd_ha_{ha['record_id']}_{idx_h}"):
                                     with st.spinner("Mengunggah foto & memperbarui Cloud..."):
-                                        extra_urls = upload_multiple_images(add_ha_pics, "site_hard_akses") if add_ha_pics else []
+                                        unggah = BatchUnggah()
+                                        extra_urls = unggah.banyak_foto(add_ha_pics, "site_hard_akses", "Foto Susulan")
                                         merged_urls = ha["photos"] + extra_urls
                                         target_sh = ha.get("source_sheet", "Site Hard Akses")
-                                        if target_sh == "Site Hard Akses":
+                                        if unggah.lapor_gagal():
+                                            pass  # pembaruan sengaja tidak ditulis
+                                        elif target_sh == "Site Hard Akses":
                                             df_ha_upd = df_ha_pbu.copy()
                                             mask_rid = df_ha_upd["Record_ID"].astype(str) == str(ha["record_id"])
                                             if mask_rid.any():
@@ -20224,9 +20316,8 @@ elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
                     st.error("⚠️ Nama Tim wajib diisi!")
                 else:
                     with st.spinner("Menyimpan data sertifikat..."):
-                        url_bukti_srt = ""
-                        if srt_file is not None:
-                            url_bukti_srt = upload_datalog(srt_file, "sidavid_sertifikat") if srt_file.name.lower().endswith(".pdf") else upload_image(srt_file, "sidavid_sertifikat")
+                        unggah = BatchUnggah()
+                        url_bukti_srt = unggah.dokumen(srt_file, "sidavid_sertifikat", "Scan / Foto Sertifikat")
                         st_berlaku = sidavid_eval_expired(srt_punya, srt_tgl_exp)
                         rec_srt = {
                             "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -20241,7 +20332,9 @@ elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
                             "URL_Bukti": url_bukti_srt or "",
                             "Catatan": srt_cat
                         }
-                        if gsheet_append_row("SiDAVID_Sertifikat", COLS_SERTIF, rec_srt):
+                        if unggah.lapor_gagal():
+                            pass  # data sengaja tidak ditulis
+                        elif gsheet_append_row("SiDAVID_Sertifikat", COLS_SERTIF, rec_srt):
                             st.success(f"✅ Data sertifikat **{srt_jenis}** untuk **{srt_nama}** berhasil disimpan!")
                             st.rerun()
                         else:
@@ -20450,9 +20543,8 @@ elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
                     st.error("⚠️ Kategori Validasi dan Nama Objek/Personel wajib diisi!")
                 else:
                     with st.spinner("Menyimpan validasi internal..."):
-                        url_lnn = ""
-                        if lnn_file is not None:
-                            url_lnn = upload_datalog(lnn_file, "sidavid_lainnya") if lnn_file.name.lower().endswith(".pdf") else upload_image(lnn_file, "sidavid_lainnya")
+                        unggah = BatchUnggah()
+                        url_lnn = unggah.dokumen(lnn_file, "sidavid_lainnya", "Bukti Dokumen / Foto")
                         rec_lnn = {
                             "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             "NOP": lnn_nop,
@@ -20465,7 +20557,9 @@ elif menu == "🛡️ SiDAVID (Verifikasi Internal)":
                             "URL_Bukti": url_lnn or "",
                             "Catatan": lnn_cat
                         }
-                        if gsheet_append_row("SiDAVID_Validasi_Lain", COLS_LAINNYA, rec_lnn):
+                        if unggah.lapor_gagal():
+                            pass  # data sengaja tidak ditulis
+                        elif gsheet_append_row("SiDAVID_Validasi_Lain", COLS_LAINNYA, rec_lnn):
                             st.success(f"✅ Data validasi **{lnn_kat}** ({lnn_obj}) berhasil disimpan!")
                             st.rerun()
                         else:
@@ -21187,7 +21281,8 @@ elif menu == "🚧 Form & Peta Hard Akses":
                         st.error("⚠️ Site ID, Lokasi Kendala, minimal 1 Moda Wajib, dan Keterangan Detail wajib diisi!")
                     else:
                         with st.spinner("⏳ Mengunggah eviden foto ke Cloudinary & menyimpan ke Google Sheets tab `Site Hard Akses`..."):
-                            urls_sha = upload_multiple_images(sha_pics, "site_hard_akses") if sha_pics else []
+                            unggah = BatchUnggah()
+                            urls_sha = unggah.banyak_foto(sha_pics, "site_hard_akses", "Foto Hard Akses")
                             rec_sha = {
                                 "Record_ID": f"SHA-{'PBU' if is_pbu_sel else 'PLK'}-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}",
                                 "Timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -21213,7 +21308,9 @@ elif menu == "🚧 Form & Peta Hard Akses":
                                 "Keterangan_Detail": sha_ket.strip(),
                                 "Foto_URLs": json.dumps(urls_sha, ensure_ascii=False)
                             }
-                            if gsheet_append_row("Site Hard Akses", COLS_SITE_HARD_AKSES, rec_sha):
+                            if unggah.lapor_gagal():
+                                pass  # laporan sengaja tidak ditulis
+                            elif gsheet_append_row("Site Hard Akses", COLS_SITE_HARD_AKSES, rec_sha):
                                 st.success(f"✅ Data Hard Akses **{sha_sid_norm} ({nop_clean})** beserta {len(urls_sha)} foto berhasil disimpan ke sheet **`Site Hard Akses`**!")
                                 st.rerun()
                             else:
@@ -21292,11 +21389,14 @@ elif menu == "🚧 Form & Peta Hard Akses":
                             u_pics = st.file_uploader("➕ Tambah Foto Susulan:", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, key=f"sha_upic_{ha['record_id']}_{idx_g}")
                             if st.button("💾 Simpan Update ke `Site Hard Akses`", type="primary", key=f"btn_sha_upd_{ha['record_id']}_{idx_g}"):
                                 with st.spinner("Memperbarui data & mengunggah foto..."):
-                                    ex_u = upload_multiple_images(u_pics, "site_hard_akses") if u_pics else []
+                                    unggah = BatchUnggah()
+                                    ex_u = unggah.banyak_foto(u_pics, "site_hard_akses", "Foto Susulan")
                                     merged_p = ha["photos"] + ex_u
                                     df_u = df_sha_raw.copy()
                                     mk = df_u["Record_ID"].astype(str) == str(ha["record_id"])
-                                    if mk.any():
+                                    if unggah.lapor_gagal():
+                                        pass  # pembaruan sengaja tidak ditulis
+                                    elif mk.any():
                                         df_u.loc[mk, "Status_Akses"] = u_st
                                         df_u.loc[mk, "Rute_Wajib_Moda"] = u_moda
                                         df_u.loc[mk, "Rekomendasi_Rute_Detail"] = u_rute
