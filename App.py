@@ -13,8 +13,8 @@
 #     dari HP lebih cepat; gagal -> memakai file asli.
 #  6. HP: tombol/isian besar (44-54px), tab bisa digeser, bilah atas
 #     menempel, overscroll dikunci agar tidak tarik-untuk-muat-ulang.
-# CATATAN KEAMANAN: file ini masih memuat kredensial tertanam (Cloudinary,
-# sandi admin/RTS/portal). Disarankan diputar ulang & dipindah ke st.secrets.
+# KEAMANAN: tidak ada kunci/sandi di file ini. Semua dibaca dari st.secrets;
+# daftar nama yang harus diisi ada di .streamlit/secrets.toml.example.
 # =====================================================================
 import datetime
 import pandas as pd
@@ -38,6 +38,52 @@ try:
     time.tzset()
 except Exception:
     pass
+
+import hmac as _hmac_sec
+
+# -------------------------------------------------------------------------
+# KUNCI & SANDI (dibaca dari st.secrets, tidak pernah ditulis di kode)
+# -------------------------------------------------------------------------
+def app_secret(name, default=None):
+    """Nilai st.secrets[name]; default bila secrets belum dibuat, kunci tidak ada, atau kosong."""
+    try:
+        val = st.secrets.get(name)
+    except Exception:
+        return default
+    return default if val is None or val == "" else val
+
+def password_ok(typed, secret_name):
+    """True bila sandi cocok dengan secret. Secret yang belum diisi selalu menolak (tidak ada sandi bawaan)."""
+    expected = str(app_secret(secret_name, "")).strip()
+    return bool(expected) and _hmac_sec.compare_digest(str(typed).encode("utf-8"), expected.encode("utf-8"))
+
+def password_error(secret_name, message):
+    """Pesan gagal login; bedakan sandi salah dari secret yang belum diisi."""
+    if app_secret(secret_name):
+        st.error(message)
+    else:
+        st.error(f"⚙️ `{secret_name}` belum diisi di Secrets aplikasi, jadi login ini dinonaktifkan.")
+
+def load_rts_accounts():
+    """{sandi (huruf kecil): nama RTS} dari secret RTS_ACCOUNTS."""
+    raw = app_secret("RTS_ACCOUNTS", {})
+    try:
+        return {str(k).strip().lower(): str(v).strip() for k, v in raw.items() if str(k).strip()}
+    except AttributeError:
+        return {}
+
+def load_cloudinary_accounts():
+    """Akun Cloudinary dari secret CLOUDINARY_ACCOUNTS; akun yang tidak lengkap dilewati."""
+    fields = ("cloud_name", "api_key", "api_secret")
+    accounts = []
+    for item in app_secret("CLOUDINARY_ACCOUNTS", []):
+        try:
+            acc = {f: str(item.get(f) or "").strip() for f in fields}
+        except AttributeError:
+            continue
+        if all(acc.values()):
+            accounts.append(acc)
+    return accounts
 
 # Cek ketersediaan PPTX tanpa memaksa import berat saat halaman login dibuka
 HAS_PPTX = _imp_util.find_spec("pptx") is not None
@@ -983,13 +1029,7 @@ if 'role' not in st.session_state: st.session_state['role'] = None
 if 'dashboard_area' not in st.session_state: st.session_state['dashboard_area'] = None
 if 'active_menu' not in st.session_state: st.session_state['active_menu'] = None
 
-RTS_ACCOUNTS = {
-    "doni": "DONI DAMARA",
-    "wind": "WINDA SOKENDA",
-    "winda": "WINDA SOKENDA",
-    "fauzi": "FAUZI",
-    "fahmiang": "FAHMIANG"
-}
+RTS_ACCOUNTS = load_rts_accounts()
 
 OFFICE_ALLOWED_MENUS = [
     "🏢 Portal Office",
@@ -1068,13 +1108,13 @@ if st.session_state['role'] is None and st.session_state.get('active_menu') not 
                 st.session_state['rts_entry_origin'] = "landing"
                 st.session_state['active_menu'] = "📋 To Do List RTS"
                 st.rerun()
-            elif rts_pass_home.strip() == "KUT2027":
+            elif password_ok(rts_pass_home.strip(), "ADMIN_PASS"):
                 st.session_state['rts_user'] = {"key": "admin", "rts_name": "SEMUA RTS (ADMIN)", "is_admin": True}
                 st.session_state['rts_entry_origin'] = "landing"
                 st.session_state['active_menu'] = "📋 To Do List RTS"
                 st.rerun()
             else:
-                st.error("❌ Password RTS salah!")
+                password_error("RTS_ACCOUNTS", "❌ Password RTS salah!")
 
     with col_a:
         st.markdown("""
@@ -1087,12 +1127,12 @@ if st.session_state['role'] is None and st.session_state.get('active_menu') not 
         """, unsafe_allow_html=True)
         admin_pass = st.text_input("Kata Sandi Admin:", type="password", placeholder="Sandi Admin...", key="pwd_login_main", label_visibility="collapsed")
         if st.button("🔓 LOGIN ADMIN", type="primary", use_container_width=True, key="btn_login_admin"):
-            if admin_pass == "KUT2027":
+            if password_ok(admin_pass, "ADMIN_PASS"):
                 st.session_state['role'] = 'Admin'
                 st.session_state['active_menu'] = None
                 st.rerun()
             else:
-                st.error("❌ Sandi salah!")
+                password_error("ADMIN_PASS", "❌ Sandi salah!")
 
     st.markdown("<br><br>", unsafe_allow_html=True)
     st.markdown("<div style='text-align: center; font-size: 13px; opacity: 0.7;'>Secured System Application & Database Management<br><b>Created By Okta Pradika © 2026</b></div>", unsafe_allow_html=True)
@@ -1236,6 +1276,13 @@ def _seed_local_tim_df(nop_key):
                         break
                 except Exception:
                     pass
+        if not rows:
+            # Daftar NIK tidak lagi disimpan di repositori; cadangan nama tim dibaca dari secret TIM_PLK.
+            for nm in app_secret("TIM_PLK", []):
+                nm = str(nm).strip()
+                if nm:
+                    rows.append({"NAMA": nm, "ROLE": "FME / TE", "CLUSTER": "Palangkaraya", "STATUS_AKTIF": "Aktif",
+                                 "NO_HP": "", "LAT_HB": "", "LON_HB": "", "UPDATED_AT": now_s})
         return pd.DataFrame(rows, columns=COLS_MASTER_TIM_PLK)
     else:
         rows = []
@@ -1388,24 +1435,7 @@ def load_master_lists():
 # -------------------------------------------------------------------------
 import random
 
-# Tiga Akun Cloudinary Bapak
-CLOUDINARY_ACCOUNTS = [
-    {
-        "cloud_name": "fxm61tjv",
-        "api_key": "624877324969231",
-        "api_secret": "LIFO6pfEg9fOM3nbsY8FBbVTpSI" # Sesuai codingan lama yg jalan
-    },
-    {
-        "cloud_name": "ji9i1hei",
-        "api_key": "277523771179144",
-        "api_secret": "7eg20WV-Bzf9DXEoT8rg3H99V6c"
-    },
-    {
-        "cloud_name": "tqrnzopw", # GANTI INI DENGAN CLOUD NAME DARI AKUN 48219...
-        "api_key": "482193747671566",
-        "api_secret": "GMMzzU6--yoY46u6bS45hs5Mp90"
-    }
-]
+CLOUDINARY_ACCOUNTS = load_cloudinary_accounts()
 
 def _ux_shrink_photo(raw, max_w=1600, quality=88, min_bytes=450_000):
     """Foto HP berukuran 4-12 MB diperkecil dulu (lebar maks 1600px, JPEG q88) sebelum dikirim ke Cloudinary agar submit
@@ -1432,6 +1462,9 @@ def _ux_shrink_photo(raw, max_w=1600, quality=88, min_bytes=450_000):
 
 def upload_image(file_obj, folder_name="solar_bts_healthcheck"):
     if file_obj is not None:
+        if not CLOUDINARY_ACCOUNTS:
+            st.error("⚙️ File tidak terunggah: `CLOUDINARY_ACCOUNTS` belum diisi di Secrets aplikasi.")
+            return None
         try:
             import cloudinary
             import cloudinary.uploader
@@ -1469,6 +1502,9 @@ def upload_multiple_images(file_objs, folder_name="solar_bts_healthcheck"):
 
 def upload_datalog(file_obj, folder_name="prev_datalog"):
     if file_obj is not None:
+        if not CLOUDINARY_ACCOUNTS:
+            st.error("⚙️ File tidak terunggah: `CLOUDINARY_ACCOUNTS` belum diisi di Secrets aplikasi.")
+            return None
         try:
             import cloudinary
             import cloudinary.uploader
@@ -5004,8 +5040,8 @@ def _sihd_ss():
 
 SIHD_ENOM_URL_DEFAULT = "https://mbpkalimantan.enomarea4.com/"
 SIHD_ENOM_EP_DEFAULT = "https://mbpkalimantan.enomarea4.com/data.json"
-SIHD_ENOM_USER_DEFAULT = _sihd_secret("ENOM_USER", "enom")
-SIHD_ENOM_PASS_DEFAULT = _sihd_secret("ENOM_PASS", "Huawei2026@")
+SIHD_ENOM_USER_DEFAULT = _sihd_secret("ENOM_USER")
+SIHD_ENOM_PASS_DEFAULT = _sihd_secret("ENOM_PASS")
 SIHD_NOP_UNMAPPED = "Belum Terpetakan"
 SIHD_NOP_SHORT = dict(SIHD_NOP_SHORT, **{SIHD_NOP_UNMAPPED: "?"})
 
@@ -15270,12 +15306,11 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                     st.markdown("<p style='text-align: center;'>Form ini khusus untuk tim pengerjaan Project (PO / SVA).</p>", unsafe_allow_html=True)
                     proj_pass = st.text_input("Masukkan Kata Sandi Khusus Project:", type="password", key="pwd_proj")
                     if st.button("🔓 BUKA FORM PROJECT", type="primary", use_container_width=True):
-                        import base64
-                        if base64.b64encode(proj_pass.encode()).decode() == "WXVpMjAyNSM=":
+                        if password_ok(proj_pass, "PROJECT_PASS"):
                             st.session_state['proj_unlocked'] = True
                             st.rerun()
                         else:
-                            st.error("❌ Kata sandi salah! Akses ditolak.")
+                            password_error("PROJECT_PASS", "❌ Kata sandi salah! Akses ditolak.")
             else:
                 tabs_proj = st.tabs(["📌 1. Info & Multi-Site PO/SVA", "📸 2. Dokumentasi (Opsional Jika Belum Mulai)", "📤 3. Submit Project"])
                 proj_data = {}
@@ -16584,24 +16619,24 @@ elif menu == "📋 To Do List RTS":
         rts_sess = {"key": "admin", "rts_name": "SEMUA RTS (ADMIN)", "is_admin": True}
         st.session_state["rts_user"] = rts_sess
 
-    # Gerbang Login Password-Only RTS (doni, wind, fauzi, fahmiang)
+    # Gerbang Login Password-Only RTS (sandi per orang ada di secret RTS_ACCOUNTS)
     if not rts_sess:
         c_g1, c_g2, c_g3 = st.columns([1.2, 2.6, 1.2])
         with c_g2:
             with st.container(border=True):
                 st.markdown("<h3 style='text-align:center;'>🔐 Login RTS — To Do List</h3>", unsafe_allow_html=True)
-                st.caption("Masukkan password sesuai nama RTS untuk mengelola Plan Harian & Kontrol Tim.")
+                st.caption("Masukkan password RTS Anda untuk mengelola Plan Harian & Kontrol Tim.")
                 pwd_rts_in = st.text_input("Password RTS:", type="password", placeholder="Ketik password RTS...", key="pwd_rts_gate")
                 if st.button("🔓 MASUK KE TO DO LIST RTS", type="primary", use_container_width=True, key="btn_rts_gate_go"):
                     pk = pwd_rts_in.strip().lower()
                     if pk in RTS_ACCOUNTS:
                         st.session_state["rts_user"] = {"key": pk, "rts_name": RTS_ACCOUNTS[pk], "is_admin": False}
                         st.rerun()
-                    elif pwd_rts_in.strip() == "KUT2027":
+                    elif password_ok(pwd_rts_in.strip(), "ADMIN_PASS"):
                         st.session_state["rts_user"] = {"key": "admin", "rts_name": "SEMUA RTS (ADMIN)", "is_admin": True}
                         st.rerun()
                     else:
-                        st.error("❌ Password RTS tidak dikenali!")
+                        password_error("RTS_ACCOUNTS", "❌ Password RTS tidak dikenali!")
         st.stop()
 
     active_rts_name = rts_sess["rts_name"]
@@ -17825,12 +17860,11 @@ elif menu == "💎 Executive Project Dashboard":
             st.write("")
             pwd_vault = st.text_input("Kata Sandi Otorisasi Project:", type="password", placeholder="Masukkan kata sandi rahasia...", key="input_pwd_vault")
             if st.button("🔓 BUKA EXECUTIVE DASHBOARD", type="primary", use_container_width=True):
-                import base64
-                if base64.b64encode(pwd_vault.encode()).decode() == "WXVpMjAyNSM=":
+                if password_ok(pwd_vault, "PROJECT_PASS"):
                     st.session_state['proj_dash_unlocked'] = True
                     st.rerun()
                 else:
-                    st.error("❌ Kata sandi otorisasi salah! Akses ke Executive Project ditolak.")
+                    password_error("PROJECT_PASS", "❌ Kata sandi otorisasi salah! Akses ke Executive Project ditolak.")
         st.stop()
 
     # DESAIN LUXURY INTERNATIONAL PMO DASHBOARD
@@ -19536,11 +19570,11 @@ elif menu == "📋 Program NOP & Task Force":
                     c_ha_l1, c_ha_l2 = st.columns([2, 1])
                     pwd_ha = c_ha_l1.text_input("Masukkan Kata Sandi Admin:", type="password", key="pbu_ha_pwd", label_visibility="collapsed", placeholder="Kata sandi Admin...")
                     if c_ha_l2.button("🔓 Buka Mode Input Admin", type="primary", use_container_width=True, key="btn_unlock_ha_adm"):
-                        if pwd_ha == "KUT2027":
+                        if password_ok(pwd_ha, "ADMIN_PASS"):
                             st.session_state["pbu_ha_admin_unlocked"] = True
                             st.rerun()
                         else:
-                            st.error("❌ Kata sandi Admin salah!")
+                            password_error("ADMIN_PASS", "❌ Kata sandi Admin salah!")
             else:
                 with st.expander("➕ Input Report Hard Access Site Baru (Admin + Upload Foto)", expanded=df_ha_pbu.empty):
                     all_pbu_sids = sorted(list(site_coords_pbu.keys()))
@@ -21081,11 +21115,11 @@ elif menu == "🚧 Form & Peta Hard Akses":
                 c_ul1, c_ul2 = st.columns([2, 1])
                 pwd_sha = c_ul1.text_input("Masukkan Kata Sandi Admin:", type="password", key="sha_pwd_in", label_visibility="collapsed", placeholder="Kata sandi Admin...")
                 if c_ul2.button("🔓 Buka Form Admin", type="primary", use_container_width=True, key="btn_sha_unlock"):
-                    if pwd_sha == "KUT2027":
+                    if password_ok(pwd_sha, "ADMIN_PASS"):
                         st.session_state["sha_admin_unlocked"] = True
                         st.rerun()
                     else:
-                        st.error("❌ Sandi salah!")
+                        password_error("ADMIN_PASS", "❌ Sandi salah!")
 
         if is_admin_sha:
             with st.container(border=True):
@@ -21367,11 +21401,11 @@ elif menu == "👥 Kelola Master Tim (PLK & PBU)":
             c_mt_l1, c_mt_l2 = st.columns([2, 1])
             pwd_mt = c_mt_l1.text_input("Kata Sandi Admin:", type="password", key="mt_pwd_in", label_visibility="collapsed", placeholder="Masukkan kata sandi Admin...")
             if c_mt_l2.button("🔓 Masuk Mode Admin Tim", type="primary", use_container_width=True, key="btn_mt_unlock"):
-                if pwd_mt == "KUT2027":
+                if password_ok(pwd_mt, "ADMIN_PASS"):
                     st.session_state["mt_admin_unlocked"] = True
                     st.rerun()
                 else:
-                    st.error("❌ Sandi salah!")
+                    password_error("ADMIN_PASS", "❌ Sandi salah!")
         st.stop()
 
     pilih_nop_mt = st.radio(
