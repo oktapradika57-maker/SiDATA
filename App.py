@@ -1462,10 +1462,10 @@ def _ux_shrink_photo(raw, max_w=1600, quality=88, min_bytes=450_000):
 
 def upload_image(file_obj, folder_name="solar_bts_healthcheck"):
     if file_obj is not None:
-        if not CLOUDINARY_ACCOUNTS:
-            st.error("⚙️ File tidak terunggah: `CLOUDINARY_ACCOUNTS` belum diisi di Secrets aplikasi.")
-            return None
         try:
+            if not CLOUDINARY_ACCOUNTS:
+                st.error("⚙️ File tidak terunggah: `CLOUDINARY_ACCOUNTS` belum diisi di Secrets aplikasi.")
+                raise RuntimeError("CLOUDINARY_ACCOUNTS belum diisi")
             import cloudinary
             import cloudinary.uploader
             # Pilih akun secara acak (Random) agar beban / kapasitas terbagi rata
@@ -1502,10 +1502,10 @@ def upload_multiple_images(file_objs, folder_name="solar_bts_healthcheck"):
 
 def upload_datalog(file_obj, folder_name="prev_datalog"):
     if file_obj is not None:
-        if not CLOUDINARY_ACCOUNTS:
-            st.error("⚙️ File tidak terunggah: `CLOUDINARY_ACCOUNTS` belum diisi di Secrets aplikasi.")
-            return None
         try:
+            if not CLOUDINARY_ACCOUNTS:
+                st.error("⚙️ File tidak terunggah: `CLOUDINARY_ACCOUNTS` belum diisi di Secrets aplikasi.")
+                raise RuntimeError("CLOUDINARY_ACCOUNTS belum diisi")
             import cloudinary
             import cloudinary.uploader
             selected_account = random.choice(CLOUDINARY_ACCOUNTS)
