@@ -110,6 +110,9 @@ def awan(monkeypatch):
 def buka(menu, **sesi):
     at = AppTest.from_file(str(APP), default_timeout=120)
     at.secrets["gcp_json"] = "{}"
+    # Dibaca bila akun Cloudinary dan daftar tim sudah dipindah ke st.secrets; tanpa itu tidak berpengaruh
+    at.secrets["CLOUDINARY_ACCOUNTS"] = [{"cloud_name": "tiruan", "api_key": "x", "api_secret": "x"}]
+    at.secrets["TIM_PLK"] = ["TIM UJI SATU", "TIM UJI DUA"]
     for k, v in {"active_menu": menu, **sesi}.items():
         at.session_state[k] = v
     at.run()
