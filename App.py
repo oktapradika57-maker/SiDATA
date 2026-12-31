@@ -3846,6 +3846,8 @@ def _sihd_format_pic_entry(val):
         return f"{base} ({pst})" if (base and pst) else (base or pst)
     return _clean_cell_str(val)
 
+_SIHD_UP_RE = re.compile(r"\s*(up|normal|ok|clear|cleared|aman)\s*", flags=re.I)      # nilai status yang berarti site TIDAK down
+
 def _sihd_extract_sitedown_from_records(raw_records):
     """Menormalisasi list dict/DataFrame dari data.json (Web ENOM), SiteDown_*.xls (XML/XLSX/CSV) menjadi skema Site Down lengkap."""
     if not raw_records:
@@ -3888,6 +3890,7 @@ def _sihd_extract_sitedown_from_records(raw_records):
     c_rem  = _fc(["remarks", "remark", "keterangan", "note", "notes", "reason", "alasan"])
     c_tkt  = _fc(["ticket id", "ticket_id", "ticketid", "ticket", "tiket", "inc", "swfm", "no_tiket", "incident"])
     c_alm  = _fc(["alarm name", "alarm_name", "alarmname", "alarm", "status", "event", "state"])
+    c_stt  = next((c for c in cols if _norm_c(c) in ("status", "state", "sitestatus", "statussite")), None)   # status site, terpisah dari nama alarm
     c_jpic = _fc(["jumlah pic", "jumlah_pic", "jml_pic", "pic_count", "total_pic"])
     c_pic1 = _fc(["pic mbp 1", "pic_mbp_1", "picmbp1", "pic1", "pic_1", "mbp1", "pic_mbp", "pic", "mbp", "fme", "teknisi"])
     c_pic2 = _fc(["pic mbp 2", "pic_mbp_2", "picmbp2", "pic2", "pic_2", "mbp2"])
@@ -3913,7 +3916,8 @@ def _sihd_extract_sitedown_from_records(raw_records):
         if not sid or len(sid) < 4:
             continue
         tkt = _clean_cell_str(rw.get(c_tkt)) if c_tkt else ""
-        key_u = (sid, tkt)
+        stt_v = _clean_cell_str(rw.get(c_stt)) if c_stt else ""
+        key_u = (sid, tkt, bool(_SIHD_UP_RE.fullmatch(stt_v)))        # baris UP tidak boleh menutupi baris DOWN site yang sama
         if key_u in seen:
             continue
         seen.add(key_u)
@@ -3956,6 +3960,7 @@ def _sihd_extract_sitedown_from_records(raw_records):
             "RCA": rca_v,
             "Remarks_Web": rem_v,
             "Alarm_Status": alm_v,
+            "Status_Site": stt_v,
             "Tiket_Incident": tkt or "-",
             "Jumlah_PIC_Web": _clean_cell_str(rw.get(c_jpic)) if c_jpic else ("1" if p1 else "0"),
             "PIC_Web": p1,
@@ -3966,6 +3971,22 @@ def _sihd_extract_sitedown_from_records(raw_records):
         })
     return pd.DataFrame(out)
 
+def _sihd_is_mbp_unit_list(recs, path=""):
+    """True bila daftar ini berisi unit MBP (posisi/status genset), bukan daftar site down. Tanpa ini, unit MBP yang punya kolom site_id terbaca sebagai site down."""
+    sample = [x for x in (recs or [])[:15] if isinstance(x, dict)]
+    if not sample or re.search(r"down|terdampak|affected|alarm", str(path).split(".")[-1].lower()):
+        return False
+    n_unit = 0
+    for d in sample:
+        low = {re.sub(r"[^a-z0-9]+", "", str(k).lower()): v for k, v in d.items()}
+        if any(t in k for k in low for t in ("occur", "aging", "down", "durasi", "duration", "ticket", "tiket", "alarm", "rca")):
+            return False
+        if any("down" in str(low.get(k, "")).lower() for k in ("status", "state", "kondisi")):
+            return False
+        if any(k in low for k in ("idmbp", "mbpid", "kodembp")) or any(re.match(r"\s*MBP-?\d+", str(low.get(k, "")), flags=re.I) for k in ("id", "mbp", "kode", "code", "siteid")):
+            n_unit += 1
+    return n_unit * 2 > len(sample)
+
 def _sihd_find_best_records_in_json(jd):
     """Mencari secara rekursif daftar record Site Down di dalam struktur JSON apa pun (nested dict, list of dicts, dict-of-dicts, atau list-of-lists)."""
     candidates = []
@@ -3974,7 +3995,7 @@ def _sihd_find_best_records_in_json(jd):
         if not recs or not isinstance(recs, list):
             return -1
         sample = [x for x in recs[:25] if isinstance(x, dict)]
-        if not sample:
+        if not sample or _sihd_is_mbp_unit_list(recs, path_str):
             return -1
         keys_joined = " ".join(str(k).lower() for d in sample[:5] for k in d.keys())
         score = 0
@@ -5287,13 +5308,32 @@ def _sihd_td_meta_from_json(jd):
                 pass
     return meta
 
+def _sihd_json_error(jd):
+    """Pesan error yang dikirim portal di dalam JSON (HTTP 200 tetapi sebenarnya gagal). '' bila tidak ada."""
+    if not isinstance(jd, dict):
+        return ""
+    low = {str(k).strip().lower(): v for k, v in jd.items()}
+    for k in ("error", "errors", "exception"):
+        v = low.get(k)
+        if v and str(v).strip().lower() not in ("0", "false", "no", "none", "null", "-"):
+            return _clean_cell_str(low.get("message") if v is True else v)[:120] or "tanpa keterangan"
+    if low.get("success") is False or low.get("ok") is False or str(low.get("status")).strip().lower() in ("error", "fail", "failed"):
+        return _clean_cell_str(low.get("message"))[:120] or "tanpa keterangan"
+    return ""
+
 def _sihd_td_is_valid_empty_json(jd):
     """JSON sah tetapi memang tidak berisi site (mis. [] atau {"sites": []}) ➔ artinya 0 site down, BUKAN error."""
     if isinstance(jd, list):
         return len(jd) == 0
     if isinstance(jd, dict):
-        lists = [v for v in jd.values() if isinstance(v, list)]
-        return bool(lists) and all(len(v) == 0 for v in lists)
+        if _sihd_json_error(jd):
+            return False
+        lists = {str(k): v for k, v in jd.items() if isinstance(v, list)}
+        if lists and all(len(v) == 0 for v in lists.values()):
+            return True
+        # daftar site down kosong, sisanya hanya daftar unit MBP ➔ tetap 0 site down
+        return (any(not v and re.search(r"down|terdampak|affected|site", k.lower()) for k, v in lists.items())
+                and all(not v or _sihd_is_mbp_unit_list(v, k) for k, v in lists.items()))
     return False
 
 def _sihd_hdr_dt_wib(s):
@@ -5510,6 +5550,7 @@ def sihd_td_fetch(endpoint=None, base_url=None, username=None, password=None, at
                 if r1b.status_code < 400:
                     r1 = r1b
             diag["status"] = r1.status_code
+            last_err = ""                                       # pesan percobaan sebelumnya tidak boleh menutupi hasil percobaan ini
             _note(r1)
             diag["tried"].append(f"#{attempt} GET {ep} [{r1.status_code}] ({len(r1.content or b'')} B)")
             recs, fmt, is_empty, meta, txt = (None, "", False, {}, "")
@@ -5739,8 +5780,7 @@ def sihd_td_normalize(raw_records, site_master=None, now=None, tz_mode="auto", r
         sid = _clean_cell_str(r.get("Site_ID"))
         if not sid:
             continue
-        st_raw = _clean_cell_str(r.get("Alarm_Status")).lower()
-        if re.fullmatch(r"\s*(up|normal|ok|clear|cleared|aman)\s*", st_raw):
+        if any(_SIHD_UP_RE.fullmatch(_clean_cell_str(r.get(c_))) for c_ in ("Alarm_Status", "Status_Site")):
             continue                                                                  # baris berstatus UP bukan site down
         by_sid.setdefault(sid, []).append(r)
     out = []
@@ -6466,7 +6506,7 @@ _SIHD_MON = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "MEI": 5, "JUN": 
              "NOV": 11, "NOP": 11, "DEC": 12, "DES": 12}
 
 def _sihd_vc_parse_dt(v):
-    """lastUpdated '13-DEC-2026, 10:24:49' (jam WIB) ➔ datetime naive WIB. Juga: 'YYYY-MM-DD HH:MM[:SS]' (WIB) dan epoch (UTC ➔ WIB). None bila tak terbaca."""
+    """lastUpdated '13-DEC-2026, 10:24:49' (jam WIB) ➔ datetime naive WIB. Juga: 'YYYY-MM-DD HH:MM[:SS]' (WIB, kecuali zona tertulis: Z / +08:00) dan epoch (UTC ➔ WIB). None bila tak terbaca."""
     if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
@@ -6483,10 +6523,15 @@ def _sihd_vc_parse_dt(v):
             return datetime.datetime(int(m.group(3)), _SIHD_MON[m.group(2).upper()], int(m.group(1)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
         except Exception:
             return None
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?", s)
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z\b|UTC|GMT|[+-]\d{2}:?\d{2}\b)?", s, flags=re.I)
     if m:
         try:
-            return datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+            d = datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+            z = (m.group(7) or "").upper()
+            if z:                                                  # zona tertulis jelas (Z / +08:00) ➔ ubah ke WIB
+                off = 0 if z[0] not in "+-" else int(z[0] + "1") * (int(z[1:3]) * 60 + int(z[-2:]))
+                d += datetime.timedelta(minutes=7 * 60 - off)
+            return d
         except Exception:
             return None
     if re.fullmatch(r"\d{10,13}", s):
@@ -6500,14 +6545,27 @@ def _sihd_vc_dur_min(txt):
     if isinstance(txt, (int, float)):
         return float(txt) if txt >= 0 else None
     s = str(txt).strip().lower()
-    parts = re.findall(r"(\d+)\s*(hari|jam|menit|mnt|d|h|j|m)\b", s)
+    pola = r"(\d+(?:[.,]\d+)?)\s*(hari|days?|d|jam|hours?|hrs?|h|j|menit|mnt|minutes?|mins?|m|detik|seconds?|secs?|s)(?![a-z])"
+    parts = re.findall(pola, s)
     if parts:
-        mult = {"hari": 1440, "d": 1440, "jam": 60, "h": 60, "j": 60, "menit": 1, "mnt": 1, "m": 1}
-        return float(sum(int(n) * mult[u] for n, u in parts))
+        mult = {"h": 60, "j": 60, "d": 1440, "m": 1, "s": 1 / 60}
+        tot = sum(float(n.replace(",", ".")) * (1440 if u == "hari" else 1 / 60 if u == "detik" else mult[u[0]]) for n, u in parts)
+        sisa = re.sub(pola, " ", s)
+        m = re.search(r"(\d+):(\d{2})(?::\d{2})?", sisa)                    # mis. '1 hari 04:51'
+        if m:
+            tot += int(m.group(1)) * 60 + int(m.group(2))
+            sisa = sisa.replace(m.group(0), " ")
+        return None if re.search(r"\d", sisa) else float(tot)           # ada angka bersatuan asing ➔ lebih baik kosong daripada salah
     m = re.fullmatch(r"(\d+):(\d{2})(?::(\d{2}))?", s)
     if m:
         return float(int(m.group(1)) * 60 + int(m.group(2)))
     return None
+
+def _sihd_vc_sid(v):
+    """site_id SiteDown ➔ Site ID baku. 'PLK-001' / 'PLK 001' ➔ 'PLK001'. '' bila bukan Site ID (harus memuat huruf dan angka; mis. 'TOTAL' ditolak)."""
+    s = re.sub(r"^([A-Z]{2,4})[-_ ]+(\d{2,4})(?!\d)", r"\1\2", str(v or "").strip().upper())
+    sid = _norm_site_id(s)
+    return sid if re.search(r"[A-Z]", sid) and re.search(r"\d", sid) else ""
 
 def sihd_vc_fetch(url=None, attempts=2, timeout=(6, 25), _sleep=None):
     """Tarik /api/noc-data (tanpa login). Return (payload dict | None, diag). Gagal ➔ None + pesan yang jelas (data tersimpan tidak disentuh)."""
@@ -6554,6 +6612,12 @@ def sihd_vc_fetch(url=None, attempts=2, timeout=(6, 25), _sleep=None):
                     st_known = sum(1 for s_ in jd["sites"][:300] if _stt(s_) in ("down", "up") or _stt(s_).startswith(("potential", "down")))
                     if jd["sites"] and st_known == 0:
                         last_err = "Format SiteDown berubah: kolom 'status' tidak dikenali"
+                        diag["preview"] = f"Contoh: {json.dumps(jd['sites'][:1], ensure_ascii=False, default=str)[:260]}"
+                    elif not jd["sites"] and _sihd_json_error(jd):
+                        last_err = f"SiteDown mengirim pesan error: {_sihd_json_error(jd)}"
+                        diag["preview"] = f"JSON Keys: {list(jd.keys())[:15]} | {txt[:200]}"
+                    elif any(_stt(s_).startswith("down") for s_ in jd["sites"]) and not any(_stt(s_).startswith("down") and _sihd_vc_sid(s_.get("site_id")) for s_ in jd["sites"]):
+                        last_err = "Format SiteDown berubah: kolom 'site_id' tidak dikenali"
                         diag["preview"] = f"Contoh: {json.dumps(jd['sites'][:1], ensure_ascii=False, default=str)[:260]}"
                     else:
                         diag.update({"ok": True, "elapsed": round(time.time() - t0, 2), "message": "OK", "strategy": "SiteDown (Vercel) tanpa login"})
@@ -6602,7 +6666,7 @@ def sihd_vc_normalize(payload, site_master=None, now=None, include_potential=Fal
             n_pot += 1
         if not (stt == "down" or stt.startswith("down") or (include_potential and is_pot)):
             continue
-        sid = _norm_site_id(s.get("site_id"))
+        sid = _sihd_vc_sid(s.get("site_id"))
         if not sid or sid in seen:
             continue
         seen.add(sid)
@@ -6862,7 +6926,7 @@ def sihd_val_trend_parse(payload, site_master=None, now=None, keep_hours=72):
         if t is None:
             continue
         t = t.replace(second=0, microsecond=0)
-        ids = frozenset(x for x in (_norm_site_id(i) for i in (sn.get("down_sites") or []) if isinstance(i, (str, int))) if x)
+        ids = frozenset(x for x in (_sihd_vc_sid(i) for i in (sn.get("down_sites") or []) if isinstance(i, (str, int))) if x)
         snaps[t] = ids if t not in snaps else (snaps[t] | ids)
     cut = now - datetime.timedelta(hours=keep_hours)
     lst = sorted((t, ids) for t, ids in snaps.items() if t >= cut)
@@ -6875,7 +6939,7 @@ def sihd_val_trend_parse(payload, site_master=None, now=None, keep_hours=72):
     for s in (payload or {}).get("sites") or []:
         if not isinstance(s, dict):
             continue
-        sid = _norm_site_id(s.get("site_id"))
+        sid = _sihd_vc_sid(s.get("site_id"))
         if sid in used and sid not in meta:
             g = lambda k: (lambda v: "" if v in ("-", "nan", "None") else v)(_clean_cell_str(s.get(k)))
             meta[sid] = (g("site_name") or (site_master or {}).get(sid, {}).get("Site_Name", "") or sid,

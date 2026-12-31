@@ -1,0 +1,4 @@
+# Hanya untuk menjalankan tes: pip install -r requirements-dev.txt && python -m pytest
+-r requirements.txt
+pytest
+lxml
