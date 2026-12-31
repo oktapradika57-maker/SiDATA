@@ -1,0 +1,11 @@
+# Rahasia: jangan pernah masuk ke git
+.streamlit/secrets.toml
+*service_account*.json
+
+# Data pribadi karyawan (nama + NIK)
+*NIK NOP*.xlsx
+
+# Data lokal SiSAVA saat Google Sheets tidak tersambung (berisi akun)
+sisava_local_db.json
+
+__pycache__/
