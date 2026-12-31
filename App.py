@@ -32,6 +32,7 @@ import re
 import zipfile
 import time
 import importlib.util as _imp_util
+import panel_tiket
 # ⏰ Zona waktu SiDATA = WIB (UTC+7). Server cloud umumnya UTC ➔ semua datetime.now()/date.today() & jam laporan ikut WIB.
 os.environ["TZ"] = "WIB-7"          # format POSIX (tidak butuh database zona waktu di server)
 try:
@@ -1037,6 +1038,12 @@ if st.session_state['role'] is None and st.session_state.get('active_menu') not 
             st.session_state['area_lapangan'] = 'Palangkaraya'
             st.session_state['active_menu'] = None
             st.rerun()
+        for _kol_v, _nop_v in zip(st.columns(2), ("Tarakan", "Pontianak")):
+            if _kol_v.button(_nop_v.upper(), type="secondary", use_container_width=True, key=f"btn_login_{_nop_v.lower()}"):
+                st.session_state['role'] = 'Lapangan'
+                st.session_state['area_lapangan'] = _nop_v
+                st.session_state['active_menu'] = None
+                st.rerun()
 
     with col_l:
         st.markdown("""
@@ -1532,14 +1539,18 @@ def _gsheet_retry(fn, *args, **kwargs):
             raise last_err
 
 @st.cache_resource(ttl=3600, show_spinner=False)
-def get_cached_spreadsheet():
-    """Satu koneksi Spreadsheet terpusat (di-cache 1 jam) agar seluruh modul tidak memanggil open_by_key berulang-ulang."""
+def buka_spreadsheet(sheet_id):
+    """Buka spreadsheet dengan akun layanan SiDATA (di-cache 1 jam), termasuk spreadsheet SiRapi per NOP."""
     creds_json = st.secrets["gcp_json"]
     creds_dict = json.loads(creds_json)
     scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
     client = gspread.authorize(creds)
-    return _gsheet_retry(client.open_by_key, SHEET_ID)
+    return _gsheet_retry(client.open_by_key, sheet_id)
+
+def get_cached_spreadsheet():
+    """Satu koneksi Spreadsheet terpusat agar seluruh modul tidak memanggil open_by_key berulang-ulang."""
+    return buka_spreadsheet(SHEET_ID)
 
 @st.cache_resource(ttl=3600, show_spinner=False)
 def _get_cached_ws_only(sheet_name):
@@ -14770,10 +14781,10 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
             standar_form = "Pangkalan Bun"
             nop_area_default = "Pangkalan Bun"
         else:
-            st.markdown("<h1 style='text-align: center;'>📸 Form Pelaporan (Standar/Palangkaraya)</h1>", unsafe_allow_html=True)
+            st.markdown(f"<h1 style='text-align: center;'>📸 Form Pelaporan ({st.session_state.get('area_lapangan') or 'Standar'})</h1>", unsafe_allow_html=True)
             st.info("Sistem telah mengunci akses Anda ke Form Standar berdasarkan pilihan di layar login.")
             standar_form = "Standar"
-            nop_area_default = "Palangkaraya"
+            nop_area_default = st.session_state.get('area_lapangan') or "Palangkaraya"
     else:
         st.markdown("<h1 style='text-align: center;'>⚡ Form Preventive Maintenance (Admin)</h1>", unsafe_allow_html=True)
         pilih_form = st.radio("Pilih Format Laporan:", ["Standar (Palangkaraya/Reguler)", "Pangkalan Bun"], horizontal=True)
@@ -14789,6 +14800,11 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
         fme_plk_list = load_master_tim_names("PLK")
         site_plk_list, _ = load_site_master_plk()
         fme_pbu_list, site_pbu_list = [], []
+        if nop_area_default not in ("Palangkaraya", ""):    # Tarakan & Pontianak belum punya Master Tim/Site di SiDATA: nama dari SiRapi, site diketik
+            fme_plk_list, site_plk_list = panel_tiket.nama_dari_request(buka_spreadsheet, nop_area_default), []
+
+    panel_tiket.tampilkan(buka_spreadsheet, gsheet_get_or_create_ws, "Pangkalan Bun" if standar_form == "Pangkalan Bun" else nop_area_default,
+                          site_pbu_list or site_plk_list, fme_pbu_list or fme_plk_list)
 
     # -------------------------------------------------------------------------
     # BLOK A: FORM STANDAR PALANGKARAYA (DIPISAH SPS VS REGULER TAPI 1 DATABASE)
@@ -14807,9 +14823,9 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                 c1, c2 = st.columns(2)
                 with c1:
                     if site_plk_list:
-                        site_name = st.selectbox("Pilih Site ID", [""] + site_plk_list)
+                        site_name = st.selectbox("Pilih Site ID", [""] + site_plk_list, key="sps_site")
                     else:
-                        site_name = st.text_input("Nama / ID Site", placeholder="Contoh: BTS-PKY-001")
+                        site_name = st.text_input("Nama / ID Site", placeholder="Contoh: BTS-PKY-001", key="sps_site")
                         
                     opsi_nop = ["Palangkaraya", "Pangkalan Bun", "Tarakan", "Pontianak", "Lainnya"]
                     idx_default = opsi_nop.index(nop_area_default) if nop_area_default in opsi_nop else 0
@@ -14817,7 +14833,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                     check_date = st.date_input("Tanggal Pengecekan", value=datetime.date.today())
                 with c2:
                     if fme_plk_list:
-                        technician_name = st.multiselect("Pilih Nama Pelaksana / FME (Bisa >1):", fme_plk_list)
+                        technician_name = st.multiselect("Pilih Nama Pelaksana / FME (Bisa >1):", fme_plk_list, key="sps_fme")
                     else:
                         tek_str = st.text_input("Nama Pelaksana / Teknisi")
                         technician_name = [tek_str] if tek_str else []
@@ -14981,6 +14997,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                 "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 "site_name": site_name, 
                                 "kategori": "SPS", 
+                                "tiket": panel_tiket.nomor_terpilih(),
                                 "nop": nop_area, 
                                 "teknisi": tek_str_final,
                                 "status": final_status, 
@@ -15016,6 +15033,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                 fetch_data_from_gsheets.clear()
                                 if 'laporan_db' in st.session_state: st.session_state['laporan_db'].append(report_dict)
                                 st.success("✅ BERHASIL! Data SPS telah diamankan ke Baris Teratas Spreadsheet.")
+                                panel_tiket.catat(gsheet_get_or_create_ws, report_dict, "SPS")
                             else:
                                 st.error("⚠️ Gagal menyambung ke Server Database.")
 
@@ -15227,6 +15245,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                 "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 "site_name": site_name_reg,
                                 "kategori": "Site Reguler",
+                                "tiket": panel_tiket.nomor_terpilih(),
                                 "nop": nop_area_reg,
                                 "teknisi": tek_str_reg,
                                 "role_fme": role_fme_reg,
@@ -15255,6 +15274,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                                 fetch_data_from_gsheets.clear()
                                 if 'laporan_db' in st.session_state: st.session_state['laporan_db'].append(report_dict)
                                 st.success("✅ BERHASIL! Data Laporan Site Reguler (beserta Audit Tower) telah diamankan ke Spreadsheet.")
+                                panel_tiket.catat(gsheet_get_or_create_ws, report_dict, "Site Reguler")
                             else:
                                 st.error("⚠️ Gagal menyambung ke Server Database.")
         elif site_category == "Project":
@@ -15529,7 +15549,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                     pb_sid = st.text_input("Site ID", key="pb_sid")
                     
             with c2:
-                pb_tick = st.text_input("Ticket#")
+                pb_tick = st.text_input("Ticket#", key="pb_tick")
                 pb_tgl = st.text_input("Tanggal On Site", value=datetime.date.today().strftime("%d %B %Y"))
                 pb_catuan = st.selectbox("Catuan Power Utama", ["GENSET", "PLN", "SPS", "LAINNYA"])
                 
@@ -15655,6 +15675,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                             "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             "site_name": pb_sid,
                             "kategori": "Pangkalan Bun", 
+                            "tiket": panel_tiket.nomor_terpilih(),
                             "nop": "Pangkalan Bun", 
                             "teknisi": tek_pb_str,
                             "status": pb_status_akhir, 
@@ -15691,6 +15712,7 @@ if menu in ["📝 Form Preventive Check", "📸 Form Pelaporan (Lapangan)"]:
                             wa_url = f"https://wa.me/?text={urllib.parse.quote(wa_text)}"
                             
                             st.success("✅ BERHASIL! Data Visit & Dokumentasi Foto Pangkalan Bun telah tersimpan di Baris Teratas.")
+                            panel_tiket.catat(gsheet_get_or_create_ws, report_dict, "Pangkalan Bun")
                             st.markdown("### 📱 Langkah Terakhir: Bagikan Laporan")
                             st.markdown("Silakan tekan tombol di bawah ini untuk langsung membagikan rangkuman laporan Anda ke Grup WhatsApp.")
                             st.link_button("🚀 BUKA WHATSAPP & KIRIM LAPORAN", wa_url, type="primary")
